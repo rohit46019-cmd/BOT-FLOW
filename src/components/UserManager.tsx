@@ -33,7 +33,8 @@ interface UserManagerProps {
   setTwoFactorInput: (val: string) => void;
   direction?: number;
   slideVariants?: any;
-  handleSaveApiCredentials?: () => void;
+  handleSaveApiCredentials?: () => Promise<boolean> | void;
+  currentProfileId?: string;
 }
 
 const UserManager: React.FC<UserManagerProps> = ({
@@ -65,7 +66,9 @@ const UserManager: React.FC<UserManagerProps> = ({
   direction = 0,
   slideVariants,
   handleSaveApiCredentials,
+  currentProfileId: propProfileId,
 }) => {
+  const [isSavingCreds, setIsSavingCreds] = useState(false);
   // Resend code cooldown countdown (default 60 seconds)
   const [resendCooldown, setResendCooldown] = useState(60);
 
@@ -100,10 +103,10 @@ const UserManager: React.FC<UserManagerProps> = ({
 
   // Get active account info
   const profiles = JSON.parse(localStorage.getItem('profiles') || '[]');
-  const currentProfileId = localStorage.getItem('currentProfileId') || 'default';
+  const currentProfileId = propProfileId || localStorage.getItem('currentProfileId') || 'default';
   const currentProfile = profiles.find((p: any) => p.id === currentProfileId) || {
-    id: 'default',
-    name: 'Main Account'
+    id: currentProfileId,
+    name: stats?.name || (currentProfileId === 'default' ? 'Main Account' : 'Account')
   };
 
   const isConnected = stats?.isUserBotConnected;
@@ -403,13 +406,22 @@ const UserManager: React.FC<UserManagerProps> = ({
                 <motion.button
                   whileHover={{ scale: 1.01 }}
                   whileTap={{ scale: 0.99 }}
-                  onClick={() => {
-                    if (handleSaveApiCredentials) handleSaveApiCredentials();
+                  disabled={isSavingCreds}
+                  onClick={async () => {
+                    if (handleSaveApiCredentials) {
+                      setIsSavingCreds(true);
+                      try {
+                        const ok = await handleSaveApiCredentials();
+                        if (ok === false) return;
+                      } finally {
+                        setIsSavingCreds(false);
+                      }
+                    }
                     setAuthStep('phone');
                   }}
-                  className="w-full mt-2 py-3.5 rounded-xl font-black uppercase tracking-wider text-xs transition shadow-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white flex items-center justify-center gap-2"
+                  className="w-full mt-2 py-3.5 rounded-xl font-black uppercase tracking-wider text-xs transition shadow-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white flex items-center justify-center gap-2 disabled:opacity-60"
                 >
-                  <span>Next: Enter Phone Number</span>
+                  <span>{isSavingCreds ? 'Saving Credentials...' : 'Next: Enter Phone Number'}</span>
                   <ArrowRight size={14} />
                 </motion.button>
               </div>

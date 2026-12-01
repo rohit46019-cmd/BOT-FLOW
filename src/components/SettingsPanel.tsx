@@ -1,9 +1,10 @@
 import React, { memo, useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Bot, Zap, Plus, Trash2, CheckCircle2, Image as ImageIcon, Bell, Send, Database, Download, Upload, Save, RefreshCw, FileText, Eye, EyeOff, ExternalLink, Sparkles, Smartphone, FileJson, History, Calendar, Globe, Copy, Check } from 'lucide-react';
+import { Bot, Zap, Plus, Trash2, CheckCircle2, Image as ImageIcon, Bell, Send, Database, Download, Upload, Save, RefreshCw, FileText, Eye, EyeOff, ExternalLink, Sparkles, Smartphone, FileJson, History, Calendar, Globe, Copy, Check, ShieldAlert, BarChart3 } from 'lucide-react';
 import ActivityLogs from './ActivityLogs';
 import { LOGO_PRESETS } from './LogoSelectorModal';
 import { getDeviceInfo, pingDeviceSession } from '../utils/deviceTracker';
+import { apiFetch } from '../lib/api';
 
 interface SettingsPanelProps {
   darkMode: boolean;
@@ -88,6 +89,18 @@ interface SettingsPanelProps {
   handleUpdateSettings: () => void;
   handleForceUpdateAndPurge?: () => void;
   saving: boolean;
+  floodGuardEnabled?: boolean;
+  setFloodGuardEnabled?: (val: boolean) => void;
+  floodMaxMessages?: number;
+  setFloodMaxMessages?: (val: number) => void;
+  floodWindowSeconds?: number;
+  setFloodWindowSeconds?: (val: number) => void;
+  floodCooldownSeconds?: number;
+  setFloodCooldownSeconds?: (val: number) => void;
+  dailyReportEnabled?: boolean;
+  setDailyReportEnabled?: (val: boolean) => void;
+  dailyReportTime?: string;
+  setDailyReportTime?: (val: string) => void;
   direction: number;
   slideVariants: any;
 
@@ -193,6 +206,18 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
   handleUpdateSettings,
   handleForceUpdateAndPurge,
   saving,
+  floodGuardEnabled = false,
+  setFloodGuardEnabled = (_val: boolean) => {},
+  floodMaxMessages = 3,
+  setFloodMaxMessages = (_val: number) => {},
+  floodWindowSeconds = 30,
+  setFloodWindowSeconds = (_val: number) => {},
+  floodCooldownSeconds = 120,
+  setFloodCooldownSeconds = (_val: number) => {},
+  dailyReportEnabled = false,
+  setDailyReportEnabled = (_val: boolean) => {},
+  dailyReportTime = "22:00",
+  setDailyReportTime = (_val: string) => {},
   direction,
   slideVariants,
 
@@ -225,6 +250,24 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [botInfo, setBotInfo] = useState<{ id: number; firstName: string; username: string } | null>(null);
   const [isTestingWelcome, setIsTestingWelcome] = useState(false);
   const [isTestingTopic, setIsTestingTopic] = useState(false);
+  const [isSendingDailyReport, setIsSendingDailyReport] = useState(false);
+
+  const handleSendDailyReportNow = async () => {
+    setIsSendingDailyReport(true);
+    try {
+      const res = await apiFetch("/api/daily-report/send-now", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        showNotification("success", `Daily Summary Report Telegram Bot par bhej diya gaya! (${data.sentCount || 1} chat)`);
+      } else {
+        showNotification("error", data.error || "Report send failed. Bot Token aur /start check karein.");
+      }
+    } catch (e: any) {
+      showNotification("error", e?.message || "Network error sending daily report.");
+    } finally {
+      setIsSendingDailyReport(false);
+    }
+  };
 
   const handleTestTopicRename = async () => {
     setIsTestingTopic(true);
@@ -916,6 +959,83 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </div>
       </div>
 
+      {/* Feature #6: Anti-Spam / User Flood Guard Card */}
+      <div className={`p-3.5 sm:p-4 rounded-xl border transition-all duration-200 shadow-xs ${
+        darkMode ? 'bg-neutral-900/70 border-rose-500/25 hover:border-rose-500/40' : 'bg-white border-rose-200 hover:border-rose-300'
+      }`}>
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center space-x-2">
+            <div className="p-1.5 rounded-lg bg-gradient-to-br from-rose-500 to-orange-600 text-white shadow-xs">
+              <ShieldAlert size={14} />
+            </div>
+            <div>
+              <h3 className={`text-xs font-black uppercase tracking-wider ${darkMode ? 'text-rose-300' : 'text-rose-900'}`}>
+                Anti-Spam Flood Guard
+              </h3>
+              <p className="text-[9px] text-slate-400 font-medium">Stop spammer users from looping keyword replies</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFloodGuardEnabled(!floodGuardEnabled)}
+            className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full transition-colors focus:outline-none ${floodGuardEnabled ? 'bg-rose-500' : 'bg-slate-400/40'}`}
+          >
+            <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform shadow-xs ${floodGuardEnabled ? 'translate-x-4' : 'translate-x-1'}`} />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2">
+          <div className="space-y-1">
+            <label className={`text-[8.5px] font-black uppercase tracking-wider block ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+              Max Hits
+            </label>
+            <input
+              type="number"
+              min={2}
+              max={50}
+              value={floodMaxMessages}
+              onChange={(e) => setFloodMaxMessages(Math.max(2, parseInt(e.target.value) || 3))}
+              className={`w-full p-1.5 border rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-xs font-mono text-center transition ${
+                darkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className={`text-[8.5px] font-black uppercase tracking-wider block ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+              Window (Sec)
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={3600}
+              value={floodWindowSeconds}
+              onChange={(e) => setFloodWindowSeconds(Math.max(5, parseInt(e.target.value) || 30))}
+              className={`w-full p-1.5 border rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-xs font-mono text-center transition ${
+                darkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className={`text-[8.5px] font-black uppercase tracking-wider block ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+              Mute (Sec)
+            </label>
+            <input
+              type="number"
+              min={10}
+              max={86400}
+              value={floodCooldownSeconds}
+              onChange={(e) => setFloodCooldownSeconds(Math.max(10, parseInt(e.target.value) || 120))}
+              className={`w-full p-1.5 border rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-xs font-mono text-center transition ${
+                darkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            />
+          </div>
+        </div>
+        <p className={`mt-2 text-[9px] leading-tight ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+          Agar koi user <b>{floodWindowSeconds}s</b> mein <b>{floodMaxMessages}</b> se zyada baar keywords trigger karega, toh uske auto-replies <b>{floodCooldownSeconds}s</b> ke liye mute ho jayenge. (Save Settings dabakar apply karein)
+        </p>
+      </div>
+
             </>)}
 
       {activeTabSettings === "ai" && (<>
@@ -1434,6 +1554,65 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
             )}
           </AnimatePresence>
         </div>
+      </div>
+
+      {/* Feature #5: Daily Summary Report on Telegram Bot */}
+      <div className={`p-3.5 sm:p-4 rounded-xl border transition-all duration-200 shadow-xs ${
+        darkMode ? 'bg-neutral-900/70 border-indigo-500/25 hover:border-indigo-500/40' : 'bg-white border-indigo-200 hover:border-indigo-300'
+      }`}>
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center space-x-2">
+            <div className="p-1.5 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-xs">
+              <BarChart3 size={14} />
+            </div>
+            <div>
+              <h3 className={`text-xs font-black uppercase tracking-wider ${darkMode ? 'text-indigo-300' : 'text-indigo-900'}`}>
+                Daily Summary Report (Telegram Bot)
+              </h3>
+              <p className="text-[9px] text-slate-400 font-medium">Auto-send daily topics, photos, reviews & top keywords</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDailyReportEnabled(!dailyReportEnabled)}
+            className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full transition-colors focus:outline-none ${dailyReportEnabled ? 'bg-indigo-500' : 'bg-slate-400/40'}`}
+          >
+            <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform shadow-xs ${dailyReportEnabled ? 'translate-x-4' : 'translate-x-1'}`} />
+          </button>
+        </div>
+
+        <div className="flex flex-wrap sm:flex-nowrap items-end gap-2.5">
+          <div className="flex-1 min-w-[130px] space-y-1">
+            <label className={`text-[9px] font-black uppercase tracking-wider block ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+              Daily Time (IST)
+            </label>
+            <input
+              type="time"
+              value={dailyReportTime}
+              onChange={(e) => setDailyReportTime(e.target.value || "22:00")}
+              className={`w-full p-1.5 border rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none text-xs font-mono transition ${
+                darkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleSendDailyReportNow}
+            disabled={isSendingDailyReport}
+            className={`px-3 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 transition shadow-xs ${
+              isSendingDailyReport
+                ? 'bg-indigo-400/40 text-indigo-200 cursor-wait'
+                : 'bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 text-white active:scale-95'
+            }`}
+          >
+            {isSendingDailyReport ? <RefreshCw size={11} className="animate-spin" /> : <Send size={11} />}
+            <span>{isSendingDailyReport ? "Sending..." : "Send Report Now"}</span>
+          </button>
+        </div>
+
+        <p className={`mt-2 text-[9px] leading-tight ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+          Rozana <b>{dailyReportTime} IST</b> par Telegram Bot par summary bhejega. Aap Telegram Bot mein <code>/report</code> command bhejkar bhi turant report paa sakte hain. (Auto schedule ke liye Save Settings zaroor dabaye)
+        </p>
       </div>
 
             </>)}

@@ -176,10 +176,10 @@ export default function ProfileSelector({ isConnected, onSwitchAccount }: Profil
           localStorage.setItem('currentProfileId', validCurrent);
           localStorage.setItem('activeAccountId', validCurrent);
 
-          // Notify app with warm cache trigger
+          // Notify app with warm cache trigger only if profile changed or guest lock initialized
           if (matchedFromUrl || (guestLockId && guestLockId !== 'default')) {
             const activeProf = loaded.find(p => p.id === validCurrent) || matchedFromUrl;
-            window.dispatchEvent(new CustomEvent('account_changed', { detail: { accountId: validCurrent, profile: activeProf } }));
+            window.dispatchEvent(new CustomEvent('account_changed', { detail: { accountId: validCurrent, profile: activeProf, isInitialSync: true } }));
           }
           return;
         }
@@ -219,9 +219,14 @@ export default function ProfileSelector({ isConnected, onSwitchAccount }: Profil
     }
   };
 
-  // Load profiles from server & localStorage
+  // Load profiles from server & localStorage and refresh when auth status changes
   useEffect(() => {
     fetchProfiles();
+    const handleAccountsUpdated = () => {
+      fetchProfiles();
+    };
+    window.addEventListener('accounts_updated', handleAccountsUpdated);
+    return () => window.removeEventListener('accounts_updated', handleAccountsUpdated);
   }, []);
 
   // Focus input when adding

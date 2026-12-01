@@ -143,12 +143,117 @@ const escapeHtml = (text: string) => {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 };
 
-async function handleAuthError(accountId: string = 'default') {
+function isFatalTelegramAuthError(err: any): boolean {
+  const errStr = String(err?.errorMessage || err?.message || err || "").toUpperCase();
+  if (!errStr) return false;
+  // Never treat timeouts, transient disconnects, or duplicate-socket notices as permanently invalid sessions
+  if (
+    errStr.includes("TIMEOUT") ||
+    errStr.includes("AUTH_KEY_DUPLICATED") ||
+    errStr.includes("CONNECTION_NOT_INITED") ||
+    errStr.includes("FLOOD_WAIT") ||
+    errStr.includes("ETIMEDOUT") ||
+    errStr.includes("ECONNRESET") ||
+    errStr.includes("ENOTFOUND")
+  ) {
+    return false;
+  }
+  return (
+    errStr.includes("AUTH_KEY_UNREGISTERED") ||
+    errStr.includes("SESSION_REVOKED") ||
+    errStr.includes("SESSION_EXPIRED") ||
+    errStr.includes("USER_DEACTIVATED") ||
+    errStr.includes("AUTH_KEY_INVALID") ||
+    errStr.includes("AUTH_KEY_PERM_EMPTY") ||
+    errStr.includes("401: UNAUTHORIZED")
+  );
+}
+
+async function connectTelegramClientWithFallback(
+  sessionString: string,
+  apiId: number,
+  apiHash: string,
+  devInfo: { deviceModel: string; systemVersion: string; appVersion: string },
+  options: { wssTimeoutMs?: number; tcpTimeoutMs?: number; connectionRetries?: number; requestRetries?: number; floodSleepThreshold?: number } = {}
+): Promise<TelegramClient> {
+  const {
+    wssTimeoutMs = 10000,
+    tcpTimeoutMs = 14000,
+    connectionRetries = 4,
+    requestRetries = 4,
+    floodSleepThreshold = 5
+  } = options;
+
+  let clientWss: TelegramClient | null = null;
+  try {
+    clientWss = new TelegramClient(new StringSession(sessionString || ""), apiId, apiHash, {
+      connectionRetries,
+      requestRetries,
+      floodSleepThreshold,
+      deviceModel: devInfo.deviceModel,
+      systemVersion: devInfo.systemVersion,
+      appVersion: devInfo.appVersion,
+      autoReconnect: true,
+      useWSS: true,
+    });
+    try { clientWss.setLogLevel("none" as any); } catch (e) {}
+    await Promise.race([
+      clientWss.connect(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("CONNECT_TIMEOUT_WSS")), wssTimeoutMs))
+    ]);
+    return clientWss;
+  } catch (wssErr) {
+    if (clientWss) {
+      try { await clientWss.disconnect().catch(() => {}); } catch (e) {}
+      try { await clientWss.destroy().catch(() => {}); } catch (e) {}
+    }
+    const clientTcp = new TelegramClient(new StringSession(sessionString || ""), apiId, apiHash, {
+      connectionRetries: Math.max(connectionRetries, 5),
+      requestRetries,
+      floodSleepThreshold,
+      deviceModel: devInfo.deviceModel,
+      systemVersion: devInfo.systemVersion,
+      appVersion: devInfo.appVersion,
+      autoReconnect: true,
+      useWSS: false,
+    });
+    try { clientTcp.setLogLevel("none" as any); } catch (e) {}
+    try {
+      await Promise.race([
+        clientTcp.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("CONNECT_TIMEOUT")), tcpTimeoutMs))
+      ]);
+      return clientTcp;
+    } catch (tcpErr) {
+      try { await clientTcp.disconnect().catch(() => {}); } catch (e) {}
+      try { await clientTcp.destroy().catch(() => {}); } catch (e) {}
+      throw tcpErr;
+    }
+  }
+}
+
+async function handleAuthError(accountId: string = 'default', err?: any) {
+  const errStr = String(err?.errorMessage || err?.message || err || "");
+  if (err && !isFatalTelegramAuthError(err)) {
+    // For duplicate connections or transient RPC glitches, just clear in-memory socket so clean reconnect runs without deleting DB session
+    console.warn(`[Auth Error Handler] Non-fatal error for "${accountId}" (${errStr.slice(0, 120)}). Resetting in-memory socket only.`);
+    const session = accountClients.get(accountId);
+    if (session) {
+      try { await session.client.disconnect().catch(() => {}); } catch (e) {}
+      accountClients.delete(accountId);
+    }
+    if (accountId === 'default') {
+      userClient = null;
+      cachedAuthStatus = false;
+    }
+    return;
+  }
+
   const failures = (consecutiveAuthFailures.get(accountId) || 0) + 1;
   consecutiveAuthFailures.set(accountId, failures);
-  console.warn(`[Auth Error Handler] failure #${failures} for "${accountId}"`);
+  console.warn(`[Auth Error Handler] Fatal auth failure #${failures} for "${accountId}": ${errStr.slice(0, 120)}`);
   
-  // Clear in-memory client but don't delete DB string yet
+  // Clear in-memory client but don't delete DB string until confirmed multiple times
   const session = accountClients.get(accountId);
   if (session) {
     try { await session.client.disconnect().catch(() => {}); } catch (e) {}
@@ -161,7 +266,7 @@ async function handleAuthError(accountId: string = 'default') {
     cachedAuthStatus = false;
   }
 
-  if (failures >= 3) {
+  if (failures >= 5) {
     console.error(`[Auth Error Handler] Final failure for "${accountId}". Deleting session from DB.`);
     await deleteSetting("session_string", accountId).catch(() => {});
   }
@@ -281,8 +386,9 @@ async function executeApprovedReply(approvalDoc: any) {
   let toPeerInput: any = await getCachedInputEntity(client, chatId, accountId);
 
   let replyTo = replyInGeneral ? undefined : approvalDoc.message_id;
-  if (!replyTo && topicId && topicId !== 1) {
-    replyTo = topicId;
+  const targetTopMsgId = replyInGeneral ? undefined : (topicId && topicId !== 1 ? Number(topicId) : undefined);
+  if (!replyTo && targetTopMsgId) {
+    replyTo = targetTopMsgId;
   }
 
   let replySent = false;
@@ -320,12 +426,10 @@ async function executeApprovedReply(approvalDoc: any) {
             });
             const aiReply = response.text.trim();
             if (aiReply && aiReply !== "NO_REPLY") {
-              try {
-                await client.sendMessage(toPeerInput, { message: aiReply, replyTo });
-              } catch (err: any) {
-                const fallbackReplyTo = (topicId && topicId !== 1) ? topicId : undefined;
-                await client.sendMessage(toPeerInput, { message: aiReply, replyTo: fallbackReplyTo });
-              }
+              await sendTopicSafeMessage(client, toPeerInput, aiReply, {
+                replyTo,
+                topMsgId: targetTopMsgId,
+              });
               await saveLog(`AI Auto-Reply (Approved Keyword: ${matchedWord}): "${aiReply}"`, 'info', 'USERBOT', undefined, undefined, accountId);
               replySent = true;
               break;
@@ -347,88 +451,61 @@ async function executeApprovedReply(approvalDoc: any) {
         toPeerInput,
         kw.photo,
         kw.reply || "",
-        replyTo
+        replyTo,
+        targetTopMsgId
       );
       replySent = true;
     } catch (e: any) {
       console.error("Photo reply send error:", e.message);
+      if (targetTopMsgId && replyTo !== targetTopMsgId) {
+        try {
+          await sendTelegramPhotoOptimized(
+            client,
+            accountId,
+            toPeerInput,
+            kw.photo,
+            kw.reply || "",
+            targetTopMsgId,
+            targetTopMsgId
+          );
+          replySent = true;
+        } catch {}
+      }
       if (kw.reply && !replySent) {
-        await client.sendMessage(toPeerInput, { message: kw.reply, replyTo }).catch(() => {});
+        await sendTopicSafeMessage(client, toPeerInput, kw.reply, {
+          replyTo,
+          topMsgId: targetTopMsgId,
+        }).catch(() => {});
         replySent = true;
       }
     }
   } else if (kw.reply && !replySent) {
-    // 3. Text reply
-    try {
-      await client.sendMessage(toPeerInput, {
-        message: kw.reply,
-        replyTo: replyTo
-      });
-      replySent = true;
-    } catch (err: any) {
-      console.warn("Text reply with msgId replyTo failed, falling back to topicId or plain:", err.message);
-      const fallbackReplyTo = (topicId && topicId !== 1) ? topicId : undefined;
-      await client.sendMessage(toPeerInput, {
-        message: kw.reply,
-        replyTo: fallbackReplyTo
-      }).catch(e2 => {
-        return client.sendMessage(toPeerInput, { message: kw.reply });
-      });
-      replySent = true;
-    }
+    // 3. Text reply (strictly preserves topic routing)
+    await sendTopicSafeMessage(client, toPeerInput, kw.reply, {
+      replyTo,
+      topMsgId: targetTopMsgId,
+    });
+    replySent = true;
   }
 
-  // 4. Message links forwarding
+  // 4. Message links forwarding (batched & topic-routed via unified helper)
   const linksToProcess = [...(kw.message_links || [])];
   if (kw.message_link && !linksToProcess.includes(kw.message_link)) linksToProcess.push(kw.message_link);
   const normalizedLinks = linksToProcess.map((l: string) => l.trim()).filter((l: string) => l);
 
   if (normalizedLinks.length > 0) {
-    for (const link of normalizedLinks) {
-      const parts = link.split("/").filter(p => p.length > 0);
-      const messageId = parseInt(parts[parts.length - 1], 10);
-      if (!isNaN(messageId)) {
-        let fromPeer: any = chatId;
-        if (link.includes("/c/")) {
-          const cIndex = parts.indexOf("c");
-          if (cIndex !== -1 && parts[cIndex + 1]) {
-            fromPeer = `-100${parts[cIndex + 1]}`;
-          }
-        } else {
-          const tmeIndex = parts.indexOf("t.me");
-          if (tmeIndex !== -1 && parts[tmeIndex + 1]) {
-            fromPeer = parts[tmeIndex + 1];
-          } else if (parts.length >= 3) {
-            fromPeer = parts[2];
-          }
-        }
-        const topMsgId = (topicId === 1 || !topicId) ? undefined : topicId;
-
-        try {
-          let inputPeer = await getCachedInputEntity(client, typeof fromPeer === "string" && /^-?\d+$/.test(fromPeer) ? BigInt(fromPeer) : fromPeer, accountId);
-          await client.invoke(
-            new Api.messages.ForwardMessages({
-              fromPeer: inputPeer,
-              id: [messageId],
-              randomId: [BigInt(Math.floor(Math.random() * 1e15)) as any],
-              toPeer: toPeerInput,
-              topMsgId: replyInGeneral ? undefined : topMsgId,
-            }) as any
-          );
-          replySent = true;
-        } catch (fErr: any) {
-          try {
-            await userClient.forwardMessages(toPeerInput, {
-              messages: [messageId],
-              fromPeer: typeof fromPeer === "string" && /^-?\d+$/.test(fromPeer) ? BigInt(fromPeer) : fromPeer,
-              topMsgId: replyInGeneral ? undefined : topMsgId,
-            } as any);
-            replySent = true;
-          } catch (fErr2: any) {
-            console.error("Approved link forward failed:", fErr2.message);
-          }
-        }
-      }
+    const topMsgId = (topicId === 1 || !topicId) ? undefined : topicId;
+    const forwardRes = await forwardLinksBatchToTopic(
+      client,
+      accountId,
+      normalizedLinks,
+      chatId,
+      chatId,
+      replyInGeneral ? undefined : topMsgId,
+      toPeerInput
+    );
+    if (forwardRes.sentCount > 0) {
+      replySent = true;
     }
   }
 
@@ -439,7 +516,7 @@ async function executeApprovedReply(approvalDoc: any) {
 
   const successLog = `✅ Approved Keyword Reply Sent: "${matchedWord}" in ${approvalDoc.chat_title || chatId} > ${approvalDoc.topic_name || topicId}`;
   console.log(successLog);
-  await saveLog(successLog, 'info', 'USERBOT', undefined, { topicId, keyword: matchedWord });
+  await saveLog(successLog, 'info', 'USERBOT', undefined, { topicId, keyword: matchedWord }, accountId);
 
   return { success: true };
 }
@@ -500,6 +577,7 @@ async function initBotForAccount(token: string, accountId: string = "default"): 
     { command: 'status', description: 'View system status & statistics' },
     { command: 'blocked', description: 'View list of blocked topics' },
     { command: 'list', description: 'View items marked for review' },
+    { command: 'report', description: 'Send Daily Summary Report' },
     { command: 'pause', description: 'Pause auto-reply system' },
     { command: 'resume', description: 'Resume auto-reply system' },
     { command: 'scan', description: 'Run instant missed keyword scan' },
@@ -712,6 +790,19 @@ async function initBotForAccount(token: string, accountId: string = "default"): 
           reply_markup: keyboardButtons.length > 0 ? { inline_keyboard: keyboardButtons } : undefined,
           disable_web_page_preview: true
         });
+        return;
+      }
+
+      // --- COMMAND: /report (Daily Summary Report) ---
+      if (lowerText === "/report" || lowerText.startsWith("/report ")) {
+        try {
+          const result = await sendDailySummaryReport(acc, true, chatId.toString());
+          if (!result.success) {
+            await accountBot.sendMessage(chatId, `⚠️ <b>Could not build report:</b> ${escapeHtml(result.error || "Unknown error")}`, { parse_mode: 'HTML' });
+          }
+        } catch (repErr: any) {
+          await accountBot.sendMessage(chatId, `⚠️ <b>Report Error:</b> ${escapeHtml(repErr?.message || "Failed")}`, { parse_mode: 'HTML' }).catch(() => {});
+        }
         return;
       }
 
@@ -1279,6 +1370,7 @@ const KeywordSchema = new mongoose.Schema({
   approval_mode: { type: Boolean, default: false },
   blocked_users: { type: [String], default: [] }, // Blocked usernames or user IDs requiring approval
   blocked_user_keywords: { type: [String], default: [] }, // Optional specific word(s) inside this rule for which user block applies (empty = all words in this rule)
+  negative_keywords: { type: [String], default: [] }, // Excluded words/phrases: rule will NOT trigger if any of these appear in the message
   target_groups: { type: [String], default: [] }, // Target group IDs or titles
   enabled: { type: Boolean, default: true },
   notify_on_hit: { type: Boolean, default: false },
@@ -1816,35 +1908,93 @@ export function getCachedSetting(key: string, accountId: string = 'default'): st
   return typeof val === 'string' ? val : "";
 }
 
-// High Concurrency Outbound Dispatcher (25 Parallel Workers per Account for Simultaneous Multi-Topic Replies)
-const outboundQueueMap = new Map<string, Array<() => Promise<any>>>();
+// High Concurrency Outbound Dispatcher (25 Parallel Workers per Account + Priority Queue for Instant Topic Replies)
+const outboundQueueMap = new Map<string, { high: Array<() => Promise<any>>; normal: Array<() => Promise<any>> }>();
 const outboundQueueActiveCount = new Map<string, number>();
 const accountFloodWaitUntil = new Map<string, number>();
 
-export function enqueueTelegramTask(accountId: string, task: () => Promise<any>): Promise<any> {
+// Track recent incoming message IDs already processed in real-time or catchup to prevent duplicate replies
+const processedIncomingMsgMap = new Map<string, number>();
+const lastUpdateReceivedAt = new Map<string, number>();
+
+export function markIncomingMessageProcessed(accountId: string, chatId: string, messageId: number) {
+  if (!messageId) return;
+  const normChat = String(chatId || "").replace(/^-100|^ -100|^-/, "").trim();
+  const key = `${accountId || "default"}:${normChat}:${messageId}`;
+  processedIncomingMsgMap.set(key, Date.now());
+  if (processedIncomingMsgMap.size > 5000) {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [k, ts] of processedIncomingMsgMap.entries()) {
+      if (ts < cutoff || processedIncomingMsgMap.size > 4500) {
+        processedIncomingMsgMap.delete(k);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+export function isIncomingMessageProcessed(accountId: string, chatId: string, messageId: number): boolean {
+  if (!messageId) return false;
+  const normChat = String(chatId || "").replace(/^-100|^ -100|^-/, "").trim();
+  const key = `${accountId || "default"}:${normChat}:${messageId}`;
+  const ts = processedIncomingMsgMap.get(key);
+  if (!ts) return false;
+  if (Date.now() - ts > 2 * 60 * 60 * 1000) {
+    processedIncomingMsgMap.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export async function withRpcTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      })
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function enqueueTelegramTask(accountId: string, task: () => Promise<any>, highPriority: boolean = true): Promise<any> {
   return new Promise((resolve, reject) => {
     const key = accountId || 'default';
     if (!outboundQueueMap.has(key)) {
-      outboundQueueMap.set(key, []);
+      outboundQueueMap.set(key, { high: [], normal: [] });
     }
-    const queue = outboundQueueMap.get(key)!;
-    
-    queue.push(async () => {
+    const queues = outboundQueueMap.get(key)!;
+    const wrapped = async () => {
       try {
-        const res = await task();
+        const res = await Promise.race([
+          task(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("OUTBOUND_TASK_TIMEOUT")), 28000))
+        ]);
         resolve(res);
       } catch (err) {
         reject(err);
       }
-    });
+    };
+
+    if (highPriority) {
+      queues.high.push(wrapped);
+    } else {
+      queues.normal.push(wrapped);
+    }
 
     processOutboundQueue(key);
   });
 }
 
 async function processOutboundQueue(key: string) {
-  const queue = outboundQueueMap.get(key);
-  if (!queue || queue.length === 0) return;
+  const queues = outboundQueueMap.get(key);
+  if (!queues || (queues.high.length === 0 && queues.normal.length === 0)) return;
 
   // Check if this specific account is currently cooling down from a Telegram FLOOD_WAIT
   const floodUntil = accountFloodWaitUntil.get(key) || 0;
@@ -1858,8 +2008,8 @@ async function processOutboundQueue(key: string) {
   const maxConcurrent = 25; // 25 simultaneous parallel workers per account
   let activeCount = outboundQueueActiveCount.get(key) || 0;
 
-  while (queue.length > 0 && activeCount < maxConcurrent) {
-    const task = queue.shift();
+  while ((queues.high.length > 0 || queues.normal.length > 0) && activeCount < maxConcurrent) {
+    const task = queues.high.length > 0 ? queues.high.shift() : queues.normal.shift();
     if (!task) break;
 
     activeCount++;
@@ -1872,7 +2022,7 @@ async function processOutboundQueue(key: string) {
       } catch (err: any) {
         const errMsg = err?.message || String(err);
         console.error(`[Outbound Dispatcher Error (${key})]:`, errMsg);
-        
+
         // Handle Telegram Flood Wait gracefully per account without stalling other accounts
         if (errMsg.includes("FLOOD_WAIT_") || errMsg.includes("FLOOD_PREVENT") || errMsg.includes("A wait of")) {
           const match = errMsg.match(/FLOOD_WAIT_(\d+)/i) || errMsg.match(/(\d+)\s*seconds/i);
@@ -1929,6 +2079,79 @@ export function getPhotoBuffer(photoStr: string): Buffer {
   return buffer;
 }
 
+export function extractForumTopicId(message: any, isTopicCreationEvent: boolean = false): number {
+  if (!message) return 1;
+  if (isTopicCreationEvent) {
+    return Number(message.id) || 1;
+  }
+  const replyTo = message.replyTo;
+  if (replyTo) {
+    if (replyTo.replyToTopId) {
+      return Number(replyTo.replyToTopId) || 1;
+    }
+    if (replyTo.forumTopic && replyTo.replyToMsgId) {
+      return Number(replyTo.replyToMsgId) || 1;
+    }
+  }
+  if ((message as any).messageThreadId) {
+    return Number((message as any).messageThreadId) || 1;
+  }
+  return 1;
+}
+
+export async function sendTopicSafeMessage(
+  liveClient: any,
+  peer: any,
+  messageText: string,
+  options: { replyTo?: number; topMsgId?: number } = {}
+): Promise<any> {
+  const effectiveTopMsgId = (options.topMsgId && Number(options.topMsgId) !== 1)
+    ? Number(options.topMsgId)
+    : undefined;
+  // IMPORTANT: GramJS skips InputReplyToMessage completely if replyTo is undefined, which silently dumps messages in General!
+  const primaryReplyTo = options.replyTo ?? effectiveTopMsgId;
+  const topicRootReplyTo = effectiveTopMsgId;
+
+  let lastErr: any;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const useReplyTo = attempt === 0 ? primaryReplyTo : (topicRootReplyTo ?? primaryReplyTo);
+    try {
+      return await liveClient.sendMessage(peer, {
+        message: messageText,
+        replyTo: useReplyTo,
+        topMsgId: effectiveTopMsgId,
+      });
+    } catch (err: any) {
+      lastErr = err;
+      const errUpper = String(err?.errorMessage || err?.message || err || "").toUpperCase();
+      if (effectiveTopMsgId && topicRootReplyTo && (errUpper.includes("REPLY_TO_INVALID") || errUpper.includes("MESSAGE_ID_INVALID"))) {
+        try {
+          return await liveClient.sendMessage(peer, {
+            message: messageText,
+            replyTo: topicRootReplyTo,
+            topMsgId: effectiveTopMsgId,
+          });
+        } catch (err2: any) {
+          lastErr = err2;
+        }
+      }
+      if (attempt < 2) {
+        await new Promise(r => setTimeout(r, 150));
+      }
+    }
+  }
+
+  // Final attempt MUST keep replyTo = effectiveTopMsgId so it NEVER strips topic routing and falls into General
+  if (effectiveTopMsgId) {
+    return await liveClient.sendMessage(peer, {
+      message: messageText,
+      replyTo: effectiveTopMsgId,
+      topMsgId: effectiveTopMsgId,
+    });
+  }
+  throw lastErr;
+}
+
 export async function sendTelegramPhotoOptimized(
   client: any,
   accountId: string,
@@ -1938,6 +2161,8 @@ export async function sendTelegramPhotoOptimized(
   replyTo?: number,
   topMsgId?: number
 ): Promise<any> {
+  const effectiveTopMsgId = (topMsgId && Number(topMsgId) !== 1) ? Number(topMsgId) : undefined;
+  const effectiveReplyTo = replyTo ?? effectiveTopMsgId;
   const photoHash = getPhotoHash(photoStr);
   const cacheKey = `${photoHash}:${accountId || "default"}`;
 
@@ -1949,13 +2174,26 @@ export async function sendTelegramPhotoOptimized(
       const sent = await client.sendFile(peerId, {
         file: cached.media,
         caption: caption || "",
-        replyTo: replyTo,
-        topMsgId: topMsgId,
+        replyTo: effectiveReplyTo,
+        topMsgId: effectiveTopMsgId,
         forceDocument: false,
       });
       console.log(`[Fast Photo] Sent photo via cached Telegram media handle in ~25ms (Account: ${accountId})`);
       return sent;
     } catch (cachedErr: any) {
+      const errUpper = String(cachedErr?.errorMessage || cachedErr?.message || cachedErr || "").toUpperCase();
+      if (effectiveTopMsgId && effectiveReplyTo !== effectiveTopMsgId && (errUpper.includes("REPLY_TO_INVALID") || errUpper.includes("MESSAGE_ID_INVALID"))) {
+        try {
+          const sentRetry = await client.sendFile(peerId, {
+            file: cached.media,
+            caption: caption || "",
+            replyTo: effectiveTopMsgId,
+            topMsgId: effectiveTopMsgId,
+            forceDocument: false,
+          });
+          return sentRetry;
+        } catch {}
+      }
       console.warn(`[Fast Photo] Cached media reference expired (${cachedErr.message}), falling back to direct upload...`);
       telegramUploadedMediaCache.delete(cacheKey);
     }
@@ -1983,13 +2221,28 @@ export async function sendTelegramPhotoOptimized(
   const fileHandle = await uploadPromise;
 
   // 3. Send using uploaded file
-  const sent = await client.sendFile(peerId, {
-    file: fileHandle,
-    caption: caption || "",
-    replyTo: replyTo,
-    topMsgId: topMsgId,
-    forceDocument: false,
-  });
+  let sent: any;
+  try {
+    sent = await client.sendFile(peerId, {
+      file: fileHandle,
+      caption: caption || "",
+      replyTo: effectiveReplyTo,
+      topMsgId: effectiveTopMsgId,
+      forceDocument: false,
+    });
+  } catch (sendFileErr: any) {
+    if (effectiveTopMsgId && effectiveReplyTo !== effectiveTopMsgId) {
+      sent = await client.sendFile(peerId, {
+        file: fileHandle,
+        caption: caption || "",
+        replyTo: effectiveTopMsgId,
+        topMsgId: effectiveTopMsgId,
+        forceDocument: false,
+      });
+    } else {
+      throw sendFileErr;
+    }
+  }
 
   // 4. Cache the Telegram Photo media handle for subsequent 0-upload instant sends
   const photoMedia = (sent as any)?.media?.photo || (sent as any)?.media;
@@ -2012,18 +2265,25 @@ export async function sendTelegramPhotoOptimized(
 const inputEntityCache = new Map<string, { entity: any; timestamp: number }>();
 const clientEntityCachePopulatedMap = new WeakMap<any, number>();
 
-export async function populateClientEntityCache(client: any): Promise<void> {
+export async function populateClientEntityCache(client: any, force: boolean = false): Promise<void> {
   if (!client || !client.connected) return;
   const lastFetch = clientEntityCachePopulatedMap.get(client) || 0;
-  if (Date.now() - lastFetch < 30000) return; // Don't spam dialog fetches if fetched within last 30s
+  const minCooldown = force ? 5000 : 30000;
+  if (Date.now() - lastFetch < minCooldown) return;
   clientEntityCachePopulatedMap.set(client, Date.now());
 
   try {
-    // Fetch dialogs to populate GramJS internal entity cache with channel access_hashes
-    await Promise.race([
-      client.getDialogs({ limit: 150 }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("DIALOGS_TIMEOUT")), 6000))
-    ]).catch(() => {});
+    // Fetch both regular and archived dialogs to populate GramJS internal entity cache with channel access_hashes
+    await Promise.allSettled([
+      Promise.race([
+        client.getDialogs({ limit: 250 }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("DIALOGS_TIMEOUT")), 8000))
+      ]).catch(() => {}),
+      Promise.race([
+        client.getDialogs({ limit: 150, folder: 1 }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("ARCHIVED_DIALOGS_TIMEOUT")), 6000))
+      ]).catch(() => {})
+    ]);
   } catch (e) {}
 }
 
@@ -2043,28 +2303,46 @@ function getPeerKey(peer: any): string {
   return String(peer);
 }
 
-export async function getCachedInputEntity(client: any, peer: any, accountId: string = 'default'): Promise<any> {
+function isBrokenZeroAccessHashEntity(entity: any): boolean {
+  if (!entity || typeof entity !== 'object') return false;
+  const cls = entity.className || entity.constructor?.name || '';
+  if (cls === 'InputPeerChannel' || cls === 'InputChannel' || cls === 'InputPeerUser' || cls === 'InputUser') {
+    try {
+      const h = entity.accessHash;
+      return h === undefined || h === null || String(h) === '0';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function getCachedInputEntity(client: any, peer: any, accountId: string = 'default', forceRefresh: boolean = false): Promise<any> {
   if (!client) {
     throw new Error("Telegram client is not connected.");
   }
 
   const key = `${getPeerKey(peer)}:${accountId}`;
-  const cached = inputEntityCache.get(key);
-  if (cached && Date.now() - cached.timestamp < 3600000) {
-    return cached.entity;
+  if (!forceRefresh) {
+    const cached = inputEntityCache.get(key);
+    if (cached && Date.now() - cached.timestamp < 3600000 && !isBrokenZeroAccessHashEntity(cached.entity)) {
+      return cached.entity;
+    }
   }
 
   let cleanPeer: any = peer;
-  if (typeof peer === 'string') {
-    const trimmed = peer.trim();
+  if (typeof peer === 'string' || typeof peer === 'number' || typeof peer === 'bigint') {
+    const trimmed = String(peer).trim();
     if (trimmed.startsWith("https://t.me/") || trimmed.startsWith("t.me/")) {
       cleanPeer = trimmed;
     } else if (/^-?\d+$/.test(trimmed)) {
       const numStr = trimmed.replace(/^-100|^ -100|^-/, "");
       try {
-        cleanPeer = BigInt(`-100${numStr}`);
+        cleanPeer = trimmed.startsWith("-") && !trimmed.startsWith("-100") && numStr.length < 9
+          ? BigInt(`-${numStr}`)
+          : BigInt(`-100${numStr}`);
       } catch (e) {
-        cleanPeer = trimmed;
+        cleanPeer = peer;
       }
     }
   }
@@ -2073,9 +2351,8 @@ export async function getCachedInputEntity(client: any, peer: any, accountId: st
   try {
     entity = await client.getInputEntity(cleanPeer);
   } catch (err: any) {
-    // Populate client dialog entity cache from Telegram server and retry
     try {
-      await populateClientEntityCache(client);
+      await populateClientEntityCache(client, true);
       entity = await client.getInputEntity(cleanPeer);
     } catch (err2: any) {
       try {
@@ -2089,17 +2366,13 @@ export async function getCachedInputEntity(client: any, peer: any, accountId: st
           const resolved = await client.getEntity(cleanPeer);
           entity = await client.getInputEntity(resolved);
         } catch (err4: any) {
-          const rawPeerStr = getPeerKey(peer).replace(/^-100|^ -100|^-/, "");
-          if (/^\d+$/.test(rawPeerStr)) {
-            if (String(peer).startsWith("-100") || String(peer).length > 10) {
-              entity = new Api.InputPeerChannel({ channelId: rawPeerStr as any, accessHash: "0" as any });
-            } else if (String(peer).startsWith("-")) {
-              entity = new Api.InputPeerChat({ chatId: rawPeerStr as any });
-            } else {
-              entity = new Api.InputPeerUser({ userId: rawPeerStr as any, accessHash: "0" as any });
-            }
+          const rawKey = getPeerKey(peer);
+          const rawPeerStr = rawKey.replace(/^channel:|^chat:|^user:|^id:/, "").replace(/^-100|^ -100|^-/, "");
+          // Only legacy basic groups (InputPeerChat) work without an accessHash
+          if (/^\d+$/.test(rawPeerStr) && String(peer).startsWith("-") && !String(peer).startsWith("-100") && rawPeerStr.length < 10) {
+            entity = new Api.InputPeerChat({ chatId: rawPeerStr as any });
           } else {
-            const errMsg = `Could not find Telegram entity for group/chat ${getPeerKey(peer)}. Please verify that the logged-in Telegram account is a member of this group or channel.`;
+            const errMsg = `Could not find Telegram entity for ${rawKey}. Please verify that the logged-in Telegram account is a member of this group or channel.`;
             console.warn(`[InputEntity Warning] ${errMsg}`);
             throw new Error(errMsg);
           }
@@ -2108,15 +2381,203 @@ export async function getCachedInputEntity(client: any, peer: any, accountId: st
     }
   }
 
-  if (entity) {
+  if (entity && !isBrokenZeroAccessHashEntity(entity)) {
     inputEntityCache.set(key, { entity, timestamp: Date.now() });
-    if (inputEntityCache.size > 200) {
+    if (inputEntityCache.size > 300) {
       const oldestKey = [...inputEntityCache.entries()].sort((a, b) => a[1].timestamp - b[1].timestamp)[0][0];
       inputEntityCache.delete(oldestKey);
     }
   }
 
   return entity;
+}
+
+export function parseTelegramForwardLink(link: string, fallbackPeer: any): { link: string; fromPeer: any; fromPeerKey: string; messageId: number } | null {
+  const cleanLink = String(link || "").trim().split(/[?#]/)[0];
+  if (!cleanLink) return null;
+  const parts = cleanLink.split("/").filter(p => p.length > 0);
+  if (parts.length === 0) return null;
+  const messageId = parseInt(parts[parts.length - 1], 10);
+  if (isNaN(messageId) || messageId <= 0) return null;
+
+  let fromPeer: any = fallbackPeer;
+  if (cleanLink.includes("/c/")) {
+    const cIndex = parts.indexOf("c");
+    if (cIndex !== -1 && parts[cIndex + 1]) {
+      const chId = parts[cIndex + 1].replace(/^-100/, "").trim();
+      fromPeer = `-100${chId}`;
+    }
+  } else {
+    const tmeIndex = parts.findIndex(p => p.toLowerCase() === "t.me" || p.toLowerCase() === "telegram.me");
+    if (tmeIndex !== -1 && parts[tmeIndex + 1]) {
+      fromPeer = parts[tmeIndex + 1].replace(/^@/, "").trim();
+    } else if (/^-?\d+$/.test(parts[0]) && parts.length >= 2) {
+      fromPeer = parts[0];
+    }
+  }
+
+  const fromPeerKey = String(fromPeer || "").trim().toLowerCase();
+  return { link, fromPeer, fromPeerKey, messageId };
+}
+
+export async function forwardLinksBatchToTopic(
+  client: any,
+  accountId: string,
+  links: string[],
+  toPeer: any,
+  fallbackFromPeer: any,
+  topMsgId?: number,
+  fallbackToPeerInput?: any
+): Promise<{ sentCount: number; errors: string[] }> {
+  const activeClient = getAccountClient(accountId) || client;
+  if (!activeClient || !activeClient.connected) {
+    return { sentCount: 0, errors: ["Telegram client is not connected"] };
+  }
+
+  const parsedItems: Array<{ link: string; fromPeer: any; fromPeerKey: string; messageId: number }> = [];
+  const errors: string[] = [];
+
+  for (const rawLink of links) {
+    const parsed = parseTelegramForwardLink(rawLink, fallbackFromPeer);
+    if (parsed) {
+      parsedItems.push(parsed);
+    } else if (rawLink && rawLink.trim()) {
+      errors.push(`Invalid forward link: ${rawLink}`);
+    }
+  }
+
+  if (parsedItems.length === 0) {
+    return { sentCount: 0, errors };
+  }
+
+  // Group by source peer so multiple links from the same channel forward atomically in 1 RPC
+  const grouped = new Map<string, { fromPeer: any; items: Array<{ link: string; messageId: number }> }>();
+  for (const item of parsedItems) {
+    if (!grouped.has(item.fromPeerKey)) {
+      grouped.set(item.fromPeerKey, { fromPeer: item.fromPeer, items: [] });
+    }
+    grouped.get(item.fromPeerKey)!.items.push({ link: item.link, messageId: item.messageId });
+  }
+
+  let sentCount = 0;
+
+  const invokeForward = async (
+    liveClient: any,
+    fromPeerInput: any,
+    toPeerInput: any,
+    ids: number[],
+    effectiveTopMsgId?: number
+  ) => {
+    const params: any = {
+      fromPeer: fromPeerInput,
+      id: ids,
+      randomId: ids.map(() => BigInt(Math.floor(Math.random() * 1e15)) as any),
+      toPeer: toPeerInput,
+    };
+    if (effectiveTopMsgId && effectiveTopMsgId !== 1) {
+      params.topMsgId = effectiveTopMsgId;
+    }
+    return await Promise.race([
+      liveClient.invoke(new Api.messages.ForwardMessages(params) as any),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("ForwardMessages timeout")), 12000))
+    ]);
+  };
+
+  await Promise.allSettled(
+    Array.from(grouped.values()).map(async (group) => {
+      try {
+        await enqueueTelegramTask(accountId, async () => {
+          const liveClient = getAccountClient(accountId) || activeClient;
+          const targetFromPeer = typeof group.fromPeer === "string" && /^-?\d+$/.test(group.fromPeer)
+            ? BigInt(group.fromPeer)
+            : group.fromPeer;
+
+          let [fromPeerInput, toPeerInput] = await Promise.all([
+            getCachedInputEntity(liveClient, targetFromPeer, accountId),
+            fallbackToPeerInput && !isBrokenZeroAccessHashEntity(fallbackToPeerInput)
+              ? Promise.resolve(fallbackToPeerInput)
+              : getCachedInputEntity(liveClient, toPeer, accountId),
+          ]);
+
+          const ids = group.items.map(i => i.messageId);
+          try {
+            await invokeForward(liveClient, fromPeerInput, toPeerInput, ids, topMsgId);
+            sentCount += ids.length;
+            console.log(`[Target Forward] Forwarded ${ids.length} message(s) [${ids.join(",")}] to topic ${topMsgId || "General"} (${accountId})`);
+          } catch (batchErr: any) {
+            const errStr = String(batchErr?.errorMessage || batchErr?.message || batchErr || "");
+            const upperErr = errStr.toUpperCase();
+
+            // Refresh entity cache once on peer errors (never drop topMsgId into General when topMsgId > 1)
+            if (upperErr.includes("CHANNEL_INVALID") || upperErr.includes("PEER_ID_INVALID") || upperErr.includes("CHANNEL_PRIVATE") || upperErr.includes("COULD NOT FIND")) {
+              try {
+                [fromPeerInput, toPeerInput] = await Promise.all([
+                  getCachedInputEntity(liveClient, targetFromPeer, accountId, true),
+                  getCachedInputEntity(liveClient, toPeer, accountId, true),
+                ]);
+                await invokeForward(liveClient, fromPeerInput, toPeerInput, ids, topMsgId);
+                sentCount += ids.length;
+                console.log(`[Target Forward] Forwarded ${ids.length} message(s) after entity cache refresh (${accountId})`);
+                return;
+              } catch {}
+            }
+
+            // If a multi-link batch failed (e.g. one link's message was deleted -> MESSAGE_ID_INVALID), forward each link individually (strictly preserving topMsgId)
+            if (ids.length > 1) {
+              for (const item of group.items) {
+                try {
+                  await invokeForward(liveClient, fromPeerInput, toPeerInput, [item.messageId], topMsgId);
+                  sentCount += 1;
+                } catch (singleErr: any) {
+                  const sErr = String(singleErr?.errorMessage || singleErr?.message || singleErr || "");
+                  errors.push(`${item.link}: ${sErr}`);
+                  console.error(`[Target Forward] Failed single link ${item.link} (${accountId}): ${sErr}`);
+                }
+              }
+            } else {
+              errors.push(`${group.items[0].link}: ${errStr}`);
+              console.error(`[Target Forward] Failed link ${group.items[0].link} (${accountId}): ${errStr}`);
+            }
+          }
+        }, true);
+      } catch (outerErr: any) {
+        const msg = String(outerErr?.message || outerErr || "Forward failed");
+        errors.push(msg);
+        console.error(`[Target Forward] Error for peer ${group.fromPeer} (${accountId}): ${msg}`);
+      }
+    })
+  );
+
+  if (errors.length > 0 && sentCount === 0) {
+    saveLog(`[Target Forward] Failed (${errors.length} link(s)): ${errors[0]}`, 'error', 'USERBOT', undefined, { errors, topMsgId, toPeer: String(toPeer) }, accountId).catch(() => {});
+  }
+
+  return { sentCount, errors };
+}
+
+export function isRuleTargetedAtChat(kw: any, chatId: string, chatTitle: string = "", accountId: string = "default"): boolean {
+  if (!kw?.target_groups || !Array.isArray(kw.target_groups) || kw.target_groups.length === 0) {
+    return true;
+  }
+  const normalizeId = (id: string) => String(id || "").trim().replace(/^-100|^ -100|^-/, "");
+  const currentNormChat = normalizeId(chatId);
+  const currentTitleLower = String(chatTitle || "").toLowerCase().trim();
+  const registered = parseRegisteredGroups(undefined, accountId);
+  const matchedRegistered = registered.find(r => r.normalizedId === currentNormChat || r.id === chatId);
+  const registeredTitleLower = (matchedRegistered?.title || "").toLowerCase().trim();
+
+  return kw.target_groups.some((tg: string) => {
+    const rawTg = String(tg || "").trim();
+    if (!rawTg) return false;
+    const normTg = normalizeId(rawTg);
+    const tgLower = rawTg.toLowerCase();
+    return (
+      normTg === currentNormChat ||
+      rawTg === chatId.trim() ||
+      (currentTitleLower && (tgLower === currentTitleLower || currentTitleLower.includes(tgLower) || tgLower.includes(currentTitleLower))) ||
+      (registeredTitleLower && registeredTitleLower !== String(matchedRegistered?.id || "").toLowerCase() && (tgLower === registeredTitleLower || registeredTitleLower.includes(tgLower) || tgLower.includes(registeredTitleLower)))
+    );
+  });
 }
 
 // Fast In-Memory Sender Info Cache for Blocked User/Bot Approval Checks (1 hour TTL)
@@ -2181,12 +2642,12 @@ export async function isSenderBlockedForRule(
     let senderEntity: any = message?.sender || null;
     if (!senderEntity && typeof message?.getSender === "function") {
       try {
-        senderEntity = await message.getSender();
+        senderEntity = await withRpcTimeout(message.getSender(), 2500, null);
       } catch {}
     }
     if (!senderEntity && client && senderId && /^\d+$/.test(senderId)) {
       try {
-        senderEntity = await client.getEntity(BigInt(senderId));
+        senderEntity = await withRpcTimeout(client.getEntity(BigInt(senderId)), 2500, null);
       } catch {}
     }
     if (senderEntity) {
@@ -2218,7 +2679,7 @@ export async function isSenderBlockedForRule(
       viaBotUsername = cachedVia.username;
     } else {
       try {
-        const viaEntity: any = await client.getEntity(BigInt(viaBotIdStr));
+        const viaEntity: any = await withRpcTimeout(client.getEntity(BigInt(viaBotIdStr)), 2500, null);
         if (viaEntity) {
           viaBotUsername = normalizeUserIdentifier(viaEntity.username || "");
           senderInfoCache.set(viaBotIdStr, {
@@ -2255,6 +2716,331 @@ export async function isSenderBlockedForRule(
     senderId,
     senderUsername: senderUsername || senderFullName || ""
   };
+}
+
+// Feature #2: Negative Keyword Exclusion Helper (Unicode-safe word/phrase check)
+export function hasNegativeKeywordMatch(textLower: string, negativeKeywords?: any): string | null {
+  if (!textLower || !Array.isArray(negativeKeywords) || negativeKeywords.length === 0) {
+    return null;
+  }
+  for (const rawNeg of negativeKeywords) {
+    const negLower = String(rawNeg || "").toLowerCase().trim();
+    if (!negLower) continue;
+    const escapedNeg = escapeRegExp(negLower);
+    try {
+      const regex = new RegExp(`(?<=^|[^\\p{L}\\p{N}])${escapedNeg}(?=$|[^\\p{L}\\p{N}])`, 'gui');
+      if (regex.test(textLower)) {
+        return negLower;
+      }
+    } catch {
+      const fallbackRegex = new RegExp(`(^|[^a-zA-Z0-9_])${escapedNeg}($|[^a-zA-Z0-9_])`, 'i');
+      if (fallbackRegex.test(textLower)) {
+        return negLower;
+      }
+    }
+  }
+  return null;
+}
+
+// Feature #6: Anti-Spam / User Flood Guard State & Evaluator
+const userFloodTracker = new Map<string, { timestamps: number[]; mutedUntil: number; lastWarnAt: number }>();
+const dailyFloodBlockCount = new Map<string, { count: number; dateKey: string }>();
+
+function getISTDateKey(dateObj: Date = new Date()): string {
+  const istOffset = 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(dateObj.getTime() + istOffset);
+  return istDate.toISOString().slice(0, 10); // YYYY-MM-DD in IST
+}
+
+function getISTTimeString(dateObj: Date = new Date()): string {
+  const istOffset = 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(dateObj.getTime() + istOffset);
+  const hh = String(istDate.getUTCHours()).padStart(2, '0');
+  const mm = String(istDate.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function incrementFloodBlockCount(accountId: string = "default") {
+  const acc = accountId || "default";
+  const todayKey = getISTDateKey();
+  const prev = dailyFloodBlockCount.get(acc);
+  if (!prev || prev.dateKey !== todayKey) {
+    dailyFloodBlockCount.set(acc, { count: 1, dateKey: todayKey });
+  } else {
+    prev.count += 1;
+  }
+}
+
+export function getFloodBlockCountToday(accountId: string = "default"): number {
+  const acc = accountId || "default";
+  const todayKey = getISTDateKey();
+  const prev = dailyFloodBlockCount.get(acc);
+  return (prev && prev.dateKey === todayKey) ? prev.count : 0;
+}
+
+export function checkAndRecordFloodGuard(
+  accountId: string,
+  chatId: string,
+  senderKey: string
+): { isFlooding: boolean; justTriggered: boolean; count: number; maxMessages: number; windowSeconds: number; cooldownSeconds: number; remainingCooldownSec: number } {
+  const enabled = getCachedSetting("flood_guard_enabled", accountId) === "true";
+  const maxMessages = Math.max(2, parseInt(getCachedSetting("flood_max_messages", accountId) || "3", 10) || 3);
+  const windowSeconds = Math.max(5, parseInt(getCachedSetting("flood_window_seconds", accountId) || "30", 10) || 30);
+  const cooldownSeconds = Math.max(10, parseInt(getCachedSetting("flood_cooldown_seconds", accountId) || "120", 10) || 120);
+
+  if (!enabled) {
+    return { isFlooding: false, justTriggered: false, count: 0, maxMessages, windowSeconds, cooldownSeconds, remainingCooldownSec: 0 };
+  }
+
+  const nowSec = Date.now() / 1000;
+  const key = `${accountId || 'default'}:${chatId}:${senderKey || 'unknown'}`;
+  let entry = userFloodTracker.get(key);
+  if (!entry) {
+    entry = { timestamps: [], mutedUntil: 0, lastWarnAt: 0 };
+    userFloodTracker.set(key, entry);
+  }
+
+  // Cleanup map periodically if very large
+  if (userFloodTracker.size > 2000) {
+    for (const [k, v] of userFloodTracker.entries()) {
+      if (v.mutedUntil <= nowSec && (v.timestamps.length === 0 || (nowSec - v.timestamps[v.timestamps.length - 1]) > 3600)) {
+        userFloodTracker.delete(k);
+      }
+    }
+  }
+
+  if (entry.mutedUntil > nowSec) {
+    incrementFloodBlockCount(accountId);
+    return {
+      isFlooding: true,
+      justTriggered: false,
+      count: entry.timestamps.length,
+      maxMessages,
+      windowSeconds,
+      cooldownSeconds,
+      remainingCooldownSec: Math.max(1, Math.ceil(entry.mutedUntil - nowSec))
+    };
+  }
+
+  entry.timestamps = entry.timestamps.filter(ts => (nowSec - ts) <= windowSeconds);
+  entry.timestamps.push(nowSec);
+
+  if (entry.timestamps.length > maxMessages) {
+    entry.mutedUntil = nowSec + cooldownSeconds;
+    const shouldWarn = (nowSec - entry.lastWarnAt) >= Math.min(30, cooldownSeconds);
+    if (shouldWarn) entry.lastWarnAt = nowSec;
+    incrementFloodBlockCount(accountId);
+    return {
+      isFlooding: true,
+      justTriggered: shouldWarn,
+      count: entry.timestamps.length,
+      maxMessages,
+      windowSeconds,
+      cooldownSeconds,
+      remainingCooldownSec: cooldownSeconds
+    };
+  }
+
+  return {
+    isFlooding: false,
+    justTriggered: false,
+    count: entry.timestamps.length,
+    maxMessages,
+    windowSeconds,
+    cooldownSeconds,
+    remainingCooldownSec: 0
+  };
+}
+
+// Python Helper for Daily Summary Formatting
+async function runPythonSummaryFormatter(payload: any): Promise<{ html: string; plain: string } | null> {
+  return new Promise((resolve) => {
+    try {
+      const child = execFile("python3", ["fast_scanner.py", "format_daily_summary"], { maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
+        if (error || !stdout) return resolve(null);
+        try {
+          const parsed = JSON.parse(stdout);
+          if (parsed && parsed.success && parsed.html) {
+            return resolve({ html: parsed.html, plain: parsed.plain || "" });
+          }
+          resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (child.stdin) {
+        child.stdin.write(JSON.stringify(payload));
+        child.stdin.end();
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+// Feature #5: Daily Summary Report Generator & Telegram Sender
+export async function sendDailySummaryReport(
+  accountId: string = "default",
+  manualTrigger: boolean = false,
+  directReplyChatId?: string
+): Promise<{ success: boolean; sentCount?: number; error?: string; reportData?: any }> {
+  const acc = accountId || "default";
+  const targetBot = getBotForAccount(acc);
+  if (!targetBot) {
+    return { success: false, error: "Telegram Bot Token configure nahi hai ya invalid hai. Settings mein Bot Token daalein." };
+  }
+
+  const now = new Date();
+  const istOffset = 5.5 * 60 * 60 * 1000;
+  const nowIST = now.getTime() + istOffset;
+  const startOfTodayIST_ms = Math.floor(nowIST / (24 * 60 * 60 * 1000)) * (24 * 60 * 60 * 1000);
+  const startOfTodayUTC = new Date(startOfTodayIST_ms - istOffset);
+  const dateStr = getISTDateKey(now);
+
+  const accFilter = getAccountFilter(acc);
+  const [
+    accProfile,
+    todayTopics,
+    totalTopics,
+    photoStats,
+    pendingReviews,
+    verifiedReviews,
+    pendingApprovals,
+    todayKeywordLogs,
+    floodLogsToday
+  ] = await Promise.all([
+    AccountProfile.findOne({ account_id: acc }).lean().catch(() => null),
+    getTodayTopicCount(acc).catch(() => 0),
+    getTopicCount(acc).catch(() => 0),
+    getTodayPhotoSentStats(acc).catch(() => ({ count: 0, topics: [] })),
+    MarkedReview.countDocuments({
+      ...accFilter,
+      $or: [{ marked: true }, { marked: { $exists: false }, verified: false }]
+    }).catch(() => 0),
+    MarkedReview.countDocuments({ ...accFilter, verified: true }).catch(() => 0),
+    PendingApproval.countDocuments({ status: 'pending', ...accFilter }).catch(() => 0),
+    Log.find({
+      category: 'USERBOT',
+      timestamp: { $gte: startOfTodayUTC },
+      message: { $regex: /^Keyword\(s\) detected:|^Auto-replied|^Forwarded/i },
+      ...accFilter
+    }).select('message details').lean().catch(() => []),
+    Log.countDocuments({
+      category: 'FLOOD_GUARD',
+      timestamp: { $gte: startOfTodayUTC },
+      ...accFilter
+    }).catch(() => 0)
+  ]);
+
+  // Aggregate keyword hit counts & top keywords from today's logs
+  const keywordCounts = new Map<string, number>();
+  let keywordRepliesToday = 0;
+  for (const l of todayKeywordLogs as any[]) {
+    if (typeof l.message === 'string' && l.message.startsWith('Keyword(s) detected:')) {
+      keywordRepliesToday += 1;
+      try {
+        const parsed = l.details ? JSON.parse(l.details) : null;
+        if (parsed && Array.isArray(parsed.matchedWords)) {
+          for (const w of parsed.matchedWords) {
+            const wKey = String(w || '').trim();
+            if (wKey) keywordCounts.set(wKey, (keywordCounts.get(wKey) || 0) + 1);
+          }
+        }
+      } catch {}
+    }
+  }
+  const topKeywords = Array.from(keywordCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([keyword, count]) => ({ keyword, count }));
+
+  const session = accountClients.get(acc);
+  const client = session?.client || (acc === 'default' ? userClient : null);
+  const isUserBotConnected = !!(client && client.connected);
+  const isPaused = getCachedSetting("system_paused", acc) === "true";
+
+  const payload = {
+    account_name: (accProfile as any)?.name || (acc === 'default' ? 'Main Account' : acc),
+    account_id: acc,
+    date_str: dateStr,
+    is_paused: isPaused,
+    userbot_connected: isUserBotConnected,
+    today_topics: todayTopics,
+    total_topics: totalTopics,
+    today_photos: photoStats?.count || 0,
+    pending_reviews: pendingReviews,
+    verified_reviews: verifiedReviews,
+    pending_approvals: pendingApprovals,
+    keyword_replies_today: keywordRepliesToday,
+    flood_blocks_today: Math.max(floodLogsToday, getFloodBlockCountToday(acc)),
+    top_keywords: topKeywords
+  };
+
+  // Format via Python fast_scanner.py (with JS fallback)
+  const pyFormatted = await runPythonSummaryFormatter(payload);
+  const htmlMessage = pyFormatted?.html || (
+    `📊 <b>Daily Summary Report</b>\n` +
+    `👤 <b>Account:</b> ${escapeHtml(payload.account_name)} (<code>${escapeHtml(acc)}</code>)\n` +
+    `📅 <b>Date (IST):</b> <code>${dateStr}</code>\n\n` +
+    `🆕 <b>Today New Topics:</b> <code>${payload.today_topics}</code> (Total: <code>${payload.total_topics}</code>)\n` +
+    `📸 <b>Photos Received Today:</b> <code>${payload.today_photos}</code>\n` +
+    `💬 <b>Keyword Replies Today:</b> <code>${payload.keyword_replies_today}</code>\n` +
+    `📌 <b>Marked for Review:</b> <code>${payload.pending_reviews}</code> | ✅ <b>Verified:</b> <code>${payload.verified_reviews}</code>\n` +
+    `⏳ <b>Pending Approvals:</b> <code>${payload.pending_approvals}</code>\n` +
+    `🛡️ <b>Spam/Flood Blocked Today:</b> <code>${payload.flood_blocks_today}</code>`
+  );
+
+  const targetChats = new Set<string>();
+  if (directReplyChatId) {
+    targetChats.add(String(directReplyChatId));
+  } else {
+    const adminChats = await getBotAdminChatIds(acc);
+    for (const c of adminChats) {
+      if (c) targetChats.add(String(c));
+    }
+    if (client) {
+      try {
+        const me = await client.getMe().catch(() => null);
+        if (me && me.id) targetChats.add(me.id.toString());
+      } catch {}
+    }
+  }
+
+  if (targetChats.size === 0) {
+    return {
+      success: false,
+      error: "Telegram Bot ko ek baar /start bhejein taaki admin chat ID save ho sake.",
+      reportData: payload
+    };
+  }
+
+  let sentCount = 0;
+  let lastError = "";
+  for (const targetChat of targetChats) {
+    try {
+      await targetBot.sendMessage(targetChat, htmlMessage, { parse_mode: 'HTML' });
+      sentCount++;
+    } catch (err: any) {
+      lastError = String(err?.message || err || "Send failed");
+      console.warn(`[DailyReport (${acc})] Failed sending to ${targetChat}: ${lastError}`);
+    }
+  }
+
+  if (sentCount === 0) {
+    return {
+      success: false,
+      error: lastError.includes("chat not found") || lastError.includes("blocked")
+        ? "Bot par message nahi ja pa raha — Telegram par Bot kholkar /start dabaye."
+        : (lastError || "Telegram par report bhejne mein error aaya."),
+      reportData: payload
+    };
+  }
+
+  await setSetting("daily_report_last_sent_date", dateStr, acc).catch(() => {});
+  await refreshSettingsCache().catch(() => {});
+  saveLog(`Daily summary report sent (${manualTrigger ? 'manual' : 'scheduled'}) to ${sentCount} chat(s)`, 'info', 'BOT', undefined, payload, acc).catch(() => {});
+
+  return { success: true, sentCount, reportData: payload };
 }
 
 // Fast In-Memory Photo Reply Limit Cache
@@ -2327,7 +3113,9 @@ export interface AccountSession {
 export const accountClients: Map<string, AccountSession> = new Map();
 export const accountAuthStates: Map<string, { phoneCodeHash?: string; phoneNumber?: string; isConnecting?: boolean; connectingAt?: number; client?: TelegramClient }> = new Map();
 const consecutiveAuthFailures: Map<string, number> = new Map();
+const consecutivePingFailures: Map<string, number> = new Map();
 const recentLogoutAt: Map<string, number> = new Map();
+const verifyInFlightMap: Map<string, Promise<boolean>> = new Map();
 
 export function getAccountClient(accountId: string = 'default'): TelegramClient | null {
   const acc = accountId || 'default';
@@ -2340,19 +3128,18 @@ export function getAccountClient(accountId: string = 'default'): TelegramClient 
 export async function getOrConnectAccountClient(accountId: string = 'default'): Promise<TelegramClient | null> {
   const acc = accountId || 'default';
   const session = accountClients.get(acc);
+  // Return connected client immediately without making a redundant ping RPC that could tear down an active socket
   if (session?.client && session.client.connected) {
-    try {
-      const isAuth = await Promise.race([
-        session.client.isUserAuthorized().catch(() => false),
-        new Promise<boolean>((_, reject) => setTimeout(() => reject(new Error("PING_TIMEOUT")), 3000))
-      ]);
-      if (isAuth) return session.client;
-    } catch (e) {}
+    return session.client;
   }
 
-  // Auto-connect MTProto session on demand for this account if logged in
+  if (acc === 'default' && userClient && userClient.connected) {
+    return userClient;
+  }
+
+  // Auto-connect MTProto session only when disconnected
   if (verifyAndConnectAccountFn) {
-    const connected = await verifyAndConnectAccountFn(acc, true).catch(() => false);
+    const connected = await verifyAndConnectAccountFn(acc, false).catch(() => false);
     if (connected) {
       const freshSession = accountClients.get(acc);
       if (freshSession?.client && freshSession.client.connected) {
@@ -2361,9 +3148,6 @@ export async function getOrConnectAccountClient(accountId: string = 'default'): 
     }
   }
 
-  if (acc === 'default' && userClient && userClient.connected) {
-    return userClient;
-  }
   return null;
 }
 
@@ -3694,7 +4478,7 @@ export async function getKeywordReplyCount(
       chat_id: chatFilter,
       keyword_id: finalKeywordId,
       ...getAccountFilter(accountId)
-    });
+    }).lean().maxTimeMS(2500);
 
     if (!history) {
       replyHistoryCache.set(key, { count: 0, dateStr: todayIST });
@@ -3730,15 +4514,13 @@ export async function isKeywordInCooldown(
   const numTopicId = (topicId === undefined || topicId === null || isNaN(Number(topicId))) ? 0 : Number(topicId);
   const saveTopicId = (numTopicId === 0 || numTopicId === 1) ? 0 : numTopicId;
 
-  // 1. Check in-memory fast cache first
+  // 1. Check in-memory fast cache first (skip DB hit when lastHit is already known)
   const key = getReplyHistoryKey(saveTopicId, chatId, keyword._id, accountId);
   const cached = replyHistoryCache.get(key);
   if (cached && cached.lastHit) {
     const diffMs = Date.now() - cached.lastHit;
     const diffMin = diffMs / (1000 * 60);
-    if (diffMin < cooldownMin) {
-      return true;
-    }
+    return diffMin < cooldownMin;
   }
 
   // 2. Check MongoDB for persistent cooldown tracking across server restarts
@@ -3757,7 +4539,7 @@ export async function isKeywordInCooldown(
       chat_id: chatFilter,
       keyword_id: { $in: [finalKeywordId, String(keyword._id)] },
       ...getAccountFilter(accountId)
-    }).lean();
+    }).lean().maxTimeMS(2500);
 
     if (history && history.last_updated) {
       const lastHit = new Date(history.last_updated).getTime();
@@ -4624,37 +5406,15 @@ async function startServer() {
             }
 
             const replyInGeneral = (await getSetting("reply_in_general", accountId))?.value === "true";
-            const targetReplyTo = replyInGeneral ? undefined : topicId;
             const targetTopMsgId = replyInGeneral ? undefined : (topicId !== 1 ? topicId : undefined);
+            const targetReplyTo = replyInGeneral ? undefined : targetTopMsgId;
+            const liveClient = getAccountClient(accountId) || client;
+            const sendPeer = message.inputChat || message.peerId;
 
-            let sent1 = false;
-            let attempt1 = 0;
-            while (!sent1 && attempt1 < 3) {
-              try {
-                await client.sendMessage(message.peerId, {
-                  message: autoReply,
-                  replyTo: targetReplyTo,
-                  topMsgId: targetTopMsgId,
-                });
-                sent1 = true;
-              } catch (sendErr: any) {
-                attempt1++;
-                console.warn(`[New Topic] Retry ${attempt1} for welcome message:`, sendErr.message);
-                if (attempt1 >= 3) {
-                  try {
-                    await client.sendMessage(message.peerId, {
-                      message: autoReply,
-                      topMsgId: targetTopMsgId,
-                    });
-                    sent1 = true;
-                    break;
-                  } catch (lastErr) {
-                    throw sendErr;
-                  }
-                }
-                await new Promise(r => setTimeout(r, 1000));
-              }
-            }
+            await sendTopicSafeMessage(liveClient, sendPeer, autoReply, {
+              replyTo: targetReplyTo,
+              topMsgId: targetTopMsgId,
+            });
 
             await saveLog(`Welcome message sent to new topic: "${topicName}" (#${topicId}) in ${chatId}`, 'info', 'USERBOT', undefined, { topicId, topicName, chatId }, accountId);
 
@@ -4662,29 +5422,11 @@ async function startServer() {
               setTimeout(async () => {
                 try {
                   if (isTopicBlocked(topicId, accountId)) return;
-                  let sent2 = false;
-                  let attempt2 = 0;
-                  while (!sent2 && attempt2 < 3) {
-                    try {
-                      await client.sendMessage(message.peerId, {
-                        message: autoReply2,
-                        replyTo: targetReplyTo,
-                        topMsgId: targetTopMsgId,
-                      });
-                      sent2 = true;
-                    } catch (sendErr2: any) {
-                      attempt2++;
-                      if (attempt2 >= 3) {
-                        await client.sendMessage(message.peerId, {
-                          message: autoReply2,
-                          topMsgId: targetTopMsgId,
-                        }).catch(() => {});
-                        sent2 = true;
-                        break;
-                      }
-                      await new Promise(r => setTimeout(r, 1000));
-                    }
-                  }
+                  const liveClient2 = getAccountClient(accountId) || client;
+                  await sendTopicSafeMessage(liveClient2, sendPeer, autoReply2, {
+                    replyTo: targetReplyTo,
+                    topMsgId: targetTopMsgId,
+                  });
                   await saveLog(`Second welcome message sent to topic: "${topicName}" (#${topicId})`, 'info', 'USERBOT', undefined, { topicId, topicName }, accountId);
                 } catch (err2: any) {
                   console.error(`[New Topic] Failed second welcome message:`, err2.message);
@@ -4718,6 +5460,7 @@ async function startServer() {
     client.addEventHandler(async (update: any) => {
       try {
         if (!update) return;
+        lastUpdateReceivedAt.set(accountId || "default", Date.now());
         let message: any = null;
         if (
           update instanceof Api.UpdateNewChannelMessage ||
@@ -4762,6 +5505,7 @@ async function startServer() {
       // Dispatch immediately without blocking GramJS update loop
       setImmediate(async () => {
         try {
+          lastUpdateReceivedAt.set(accountId || "default", Date.now());
           const message = event?.message;
           if (!message) return;
           
@@ -4880,19 +5624,7 @@ async function startServer() {
         (message.action && Array.isArray((message.action as any).users) && (message.action as any).users.length > 0)
       );
 
-      let forumTopicId: number = 1;
-      if (isTopicCreationEvent) {
-        forumTopicId = Number(messageId);
-      } else if (message.replyTo) {
-        if (message.replyTo.replyToTopId) {
-          forumTopicId = Number(message.replyTo.replyToTopId);
-        } else if (message.replyTo.replyToMsgId) {
-          forumTopicId = Number(message.replyTo.replyToMsgId);
-        }
-      }
-      if (forumTopicId === 1 && (message as any).messageThreadId) {
-        forumTopicId = Number((message as any).messageThreadId);
-      }
+      const forumTopicId: number = extractForumTopicId(message, isTopicCreationEvent);
 
       // Check if the topic ID is blocked
       if (forumTopicId) {
@@ -5034,6 +5766,7 @@ async function startServer() {
             } else {
               // Increment in-memory counter immediately
               incrementCachedPhotoReplyCount(chatId, topicId, accountId);
+              markIncomingMessageProcessed(accountId, chatId, messageId);
 
               // Target reply parameters
               const targetTopMsgId = replyInGeneral ? undefined : (topicId && topicId !== 1 ? topicId : undefined);
@@ -5042,31 +5775,15 @@ async function startServer() {
 
               console.log(`⚡ [INSTANT PHOTO REPLY] Enqueuing auto-reply "${photoReplyMessage}" to topic ${topicId} inside ${chatId} (Account: ${accountId})`);
 
-              // 1. DISPATCH PHOTO AUTO-REPLY IMMEDIATELY (ZERO DELAY)
+              // 1. DISPATCH PHOTO AUTO-REPLY IMMEDIATELY (ZERO DELAY, STRICT TOPIC ROUTING)
               enqueueTelegramTask(accountId, async () => {
-                let sent = false;
-                let attempts = 0;
-                while (!sent && attempts < 3) {
-                  try {
-                    await client.sendMessage(message.peerId, {
-                      message: photoReplyMessage,
-                      replyTo: attempts === 0 ? targetReplyTo : (topicId && topicId !== 1 ? topicId : undefined),
-                      topMsgId: targetTopMsgId,
-                    });
-                    sent = true;
-                  } catch (sendErr: any) {
-                    attempts++;
-                    if (attempts >= 3) {
-                      await client.sendMessage(message.peerId, {
-                        message: photoReplyMessage,
-                        topMsgId: targetTopMsgId,
-                      }).catch(() => {});
-                      break;
-                    }
-                    await new Promise(r => setTimeout(r, 100));
-                  }
-                }
-              });
+                const liveClient = getAccountClient(accountId) || client;
+                const sendPeer = message.inputChat || message.peerId;
+                await sendTopicSafeMessage(liveClient, sendPeer, photoReplyMessage, {
+                  replyTo: targetReplyTo,
+                  topMsgId: targetTopMsgId,
+                });
+              }, true);
 
               // 2. Second photo reply message if scheduled
               const photoReplyMessage2Enabled = getCachedSetting("photo_reply_message_2_enabled", accountId) === "true";
@@ -5091,12 +5808,13 @@ async function startServer() {
 
                 if (shouldSendSecond) {
                   enqueueTelegramTask(accountId, async () => {
-                    await client.sendMessage(message.peerId, {
-                      message: photoReplyMessage2,
+                    const liveClient = getAccountClient(accountId) || client;
+                    const sendPeer = message.inputChat || message.peerId;
+                    await sendTopicSafeMessage(liveClient, sendPeer, photoReplyMessage2, {
                       replyTo: targetReplyTo,
                       topMsgId: targetTopMsgId,
                     }).catch(() => {});
-                  });
+                  }, true);
                 }
               }
 
@@ -5199,18 +5917,17 @@ async function startServer() {
         for (const kw of accountKeywords) {
           if (kw.enabled === false) continue;
 
-          // Check target_groups restriction if defined
-          if (kw.target_groups && kw.target_groups.length > 0) {
-            const normalizeId = (id: string) => id.toString().trim().replace(/^-100|^ -100|^-/, "");
-            const currentNormChat = normalizeId(chatId);
-            const isTargetedGroup = kw.target_groups.some((tg: string) => {
-              const normTg = normalizeId(tg);
-              return normTg === currentNormChat || chatId.includes(tg) || tg.trim() === chatId.trim();
-            });
-            if (!isTargetedGroup) {
-              console.log(`Skipping keyword rule ${kw._id} because chat ${chatId} is not in target_groups:`, kw.target_groups);
-              continue;
-            }
+          // Check target_groups restriction if defined (supports both numeric IDs and group titles)
+          if (!isRuleTargetedAtChat(kw, chatId, chatTitle, accountId)) {
+            console.log(`Skipping keyword rule ${kw._id} because chat ${chatId} is not in target_groups:`, kw.target_groups);
+            continue;
+          }
+
+          // Feature #2: Negative Keyword Exclusion check (if any excluded word/phrase is present, skip this rule)
+          const matchedNegative = hasNegativeKeywordMatch(text, kw.negative_keywords);
+          if (matchedNegative) {
+            console.log(`[NEGATIVE_KW] Skipping rule ${kw._id} because excluded word "${matchedNegative}" was found in message.`);
+            continue;
           }
 
           const triggerWords = [...(kw.keywords || [])];
@@ -5262,7 +5979,43 @@ async function startServer() {
         matches.sort((a, b) => a.index - b.index);
 
         if (matches.length > 0) {
+          // Feature #6: Anti-Spam / User Flood Guard Check
+          let floodSenderKey = `topic_${topicId || 1}`;
+          if (message?.senderId) {
+            floodSenderKey = message.senderId.toString();
+          } else if (message?.fromId?.userId) {
+            floodSenderKey = message.fromId.userId.toString();
+          } else if (message?.fromId?.channelId) {
+            floodSenderKey = `-100${message.fromId.channelId.toString()}`;
+          }
+          const floodRes = checkAndRecordFloodGuard(accountId, String(chatId), floodSenderKey);
+          if (floodRes.isFlooding) {
+            const topicNameFlood = getTopicNameFromCache(topicId, accountId) || (topicId ? `Topic #${topicId}` : "General");
+            console.log(`[FLOOD_GUARD (${accountId})] Muted replies for sender ${floodSenderKey} in ${topicNameFlood} (${floodRes.remainingCooldownSec}s left).`);
+            if (floodRes.justTriggered) {
+              saveLog(
+                `Flood Guard triggered: Muted sender ${floodSenderKey} for ${floodRes.cooldownSeconds}s in ${topicNameFlood} (${floodRes.count}/${floodRes.maxMessages} msgs in ${floodRes.windowSeconds}s)`,
+                'warn',
+                'FLOOD_GUARD',
+                undefined,
+                { chatId, topicId, senderKey: floodSenderKey, ...floodRes },
+                accountId
+              ).catch(() => {});
+              sendSseEvent('flood_blocked', {
+                accountId,
+                chatId,
+                topicId,
+                topicName: topicNameFlood,
+                senderKey: floodSenderKey,
+                cooldownSeconds: floodRes.cooldownSeconds,
+                timestamp: new Date()
+              });
+            }
+            return;
+          }
+
           keywordMatched = true;
+          markIncomingMessageProcessed(accountId, chatId, messageId);
           const keywordDelaySeconds = parseInt(getCachedSetting("keyword_delay_seconds", accountId) || "0", 10);
           
           const matchedWordsList = matches.map(m => m.matchedWord).join(", ");
@@ -5320,7 +6073,7 @@ async function startServer() {
                   ...(topicId ? { topic_id: topicId } : {}),
                   status: 'pending',
                   ...getAccountFilter(accountId)
-                });
+                }).maxTimeMS(3000);
                 const totalTriggerCount = replyHistoryCount + pendingCount;
 
                 if (totalTriggerCount >= maxReplies) {
@@ -5547,8 +6300,8 @@ async function startServer() {
                           const aiReply = responseText ? responseText.trim() : "";
                           if (aiReply && aiReply !== "NO_REPLY") {
                             await enqueueTelegramTask(accountId, async () => {
-                              await client.sendMessage(message.peerId, {
-                                message: aiReply,
+                              const liveClient = getAccountClient(accountId) || client;
+                              await sendTopicSafeMessage(liveClient, message.inputChat || message.peerId, aiReply, {
                                 replyTo: replyTo,
                                 topMsgId: targetTopMsgId,
                               });
@@ -5571,163 +6324,88 @@ async function startServer() {
               const effectiveTopicId = (topicId === undefined || topicId === null || isNaN(Number(topicId)) || Number(topicId) === 1) ? 0 : Number(topicId);
               await updateKeywordLastHit(effectiveTopicId, chatId, kw._id, accountId);
               await incrementKeywordReplyCount(effectiveTopicId, chatId, kw._id, accountId, autoResetEnabled);
+              markIncomingMessageProcessed(accountId, chatId, messageId);
 
-              // Instant Enqueued Dispatch: Send Text or Photo with topic-aware topMsgId and fallback
+              // Instant Enqueued Dispatch: Send Text/Photo and Forward Target Links concurrently using live connected client
               const targetTopMsgId = replyInGeneral ? undefined : (topicId && topicId !== 1 ? topicId : undefined);
-              const targetReplyTo = replyInGeneral ? undefined : (replyTo || message.id);
+              const targetReplyTo = replyInGeneral ? undefined : (replyTo || targetTopMsgId);
+              const dispatchTasks: Promise<any>[] = [];
 
               if (kw.reply && !kw.photo) {
-                await enqueueTelegramTask(accountId, async () => {
-                  let sent = false;
-                  let attempts = 0;
-                  while (!sent && attempts < 3) {
-                    try {
-                      await client.sendMessage(message.peerId, {
-                        message: kw.reply,
-                        replyTo: attempts === 0 ? targetReplyTo : (topicId && topicId !== 1 ? topicId : undefined),
-                        topMsgId: targetTopMsgId,
-                      });
-                      sent = true;
-                    } catch (sendErr: any) {
-                      attempts++;
-                      console.warn(`[Keyword Reply] Retry ${attempts} sending reply for "${kw.keyword}":`, sendErr.message);
-                      if (attempts >= 3) {
-                        try {
-                          await client.sendMessage(message.peerId, {
-                            message: kw.reply,
-                            topMsgId: targetTopMsgId,
-                          });
-                          sent = true;
-                          break;
-                        } catch (fallbackErr: any) {
-                          throw sendErr;
-                        }
-                      }
-                      await new Promise(r => setTimeout(r, 200));
-                    }
-                  }
-                });
+                dispatchTasks.push(
+                  enqueueTelegramTask(accountId, async () => {
+                    const liveClient = getAccountClient(accountId) || client;
+                    const sendPeer = message.inputChat || message.peerId;
+                    await sendTopicSafeMessage(liveClient, sendPeer, kw.reply, {
+                      replyTo: targetReplyTo,
+                      topMsgId: targetTopMsgId,
+                    });
+                  }, true)
+                );
               } else if (kw.photo) {
-                // Ultra-Fast Cached Telegram Photo Sender
-                await enqueueTelegramTask(accountId, async () => {
-                  let fileSent = false;
-                  let fileAttempts = 0;
-                  while (!fileSent && fileAttempts < 3) {
-                    try {
-                      await sendTelegramPhotoOptimized(
-                        client,
-                        accountId,
-                        message.peerId,
-                        kw.photo,
-                        kw.reply || "",
-                        fileAttempts === 0 ? targetReplyTo : (topicId && topicId !== 1 ? topicId : undefined),
-                        targetTopMsgId
-                      );
-                      fileSent = true;
-                    } catch (fileErr: any) {
-                      fileAttempts++;
-                      console.warn(`[Keyword Reply] Retry ${fileAttempts} sending photo for "${kw.keyword}":`, fileErr.message);
-                      if (fileAttempts >= 3) {
-                        try {
+                // Ultra-Fast Cached Telegram Photo Sender (strictly preserves topic routing on retry)
+                dispatchTasks.push(
+                  enqueueTelegramTask(accountId, async () => {
+                    const liveClient = getAccountClient(accountId) || client;
+                    const sendPeer = message.inputChat || message.peerId;
+                    let fileSent = false;
+                    let fileAttempts = 0;
+                    while (!fileSent && fileAttempts < 3) {
+                      try {
+                        await sendTelegramPhotoOptimized(
+                          liveClient,
+                          accountId,
+                          sendPeer,
+                          kw.photo,
+                          kw.reply || "",
+                          fileAttempts === 0 ? targetReplyTo : targetTopMsgId,
+                          targetTopMsgId
+                        );
+                        fileSent = true;
+                      } catch (fileErr: any) {
+                        fileAttempts++;
+                        console.warn(`[Keyword Reply] Retry ${fileAttempts} sending photo for "${kw.keyword}":`, fileErr.message);
+                        if (fileAttempts >= 3) {
                           await sendTelegramPhotoOptimized(
-                            client,
+                            liveClient,
                             accountId,
-                            message.peerId,
+                            sendPeer,
                             kw.photo,
                             kw.reply || "",
-                            undefined,
+                            targetTopMsgId,
                             targetTopMsgId
                           );
                           fileSent = true;
                           break;
-                        } catch (fErr2: any) {
-                          throw fileErr;
                         }
+                        await new Promise(r => setTimeout(r, 150));
                       }
-                      await new Promise(r => setTimeout(r, 150));
                     }
-                  }
-                });
+                  }, true)
+                );
               }
 
-              // Instant Forwarding: Forward saved message links via Outbound Dispatcher
+              // Instant Target Forwarding: Forward saved message links atomically & concurrently with reply
               if (normalizedLinks.length > 0) {
-                console.log(`[Keyword Reply] Found ${normalizedLinks.length} message link(s) to forward for keyword "${match.matchedWord}":`, normalizedLinks);
-                for (const link of normalizedLinks) {
-                  const parts = link.split("/").filter(p => p.length > 0);
-                  const messageId = parseInt(parts[parts.length - 1], 10);
-                  
-                  if (!isNaN(messageId)) {
-                    let fromPeer: any = targetGroupId;
-                    
-                    if (link.includes("/c/")) {
-                      const cIndex = parts.indexOf("c");
-                      if (cIndex !== -1 && parts[cIndex + 1]) {
-                        fromPeer = `-100${parts[cIndex + 1]}`;
-                      }
-                    } else {
-                      const tmeIndex = parts.indexOf("t.me");
-                      if (tmeIndex !== -1 && parts[tmeIndex + 1]) {
-                        fromPeer = parts[tmeIndex + 1];
-                      } else if (parts.length >= 3) {
-                        fromPeer = parts[2];
-                      }
-                    }
-
-                    console.log(`[Keyword Reply] Parsed forward link -> messageId: ${messageId}, fromPeer: ${fromPeer}, targetGroupId: ${targetGroupId}, peerId: ${message.peerId}`);
-                    const topMsgId = topicId === 1 ? undefined : topicId;
-                    
-                    await enqueueTelegramTask(accountId, async () => {
-                      try {
-                        const targetPeer = typeof fromPeer === "string" && /^-?\d+$/.test(fromPeer) ? BigInt(fromPeer) : fromPeer;
-                        const [inputPeer, toPeerInput] = await Promise.all([
-                          getCachedInputEntity(client, targetPeer, accountId),
-                          getCachedInputEntity(client, message.peerId, accountId),
-                        ]);
-
-                        console.log(`[Keyword Reply] Successfully fetched input entities for forward. Invoking ForwardMessages...`);
-                        await Promise.race([
-                          client.invoke(
-                            new Api.messages.ForwardMessages({
-                              fromPeer: inputPeer,
-                              id: [messageId],
-                              randomId: [BigInt(Math.floor(Math.random() * 1e15)) as any],
-                              toPeer: toPeerInput,
-                              topMsgId: replyInGeneral ? undefined : topMsgId,
-                            }) as any
-                          ),
-                          new Promise((_, reject) => setTimeout(() => reject(new Error("ForwardMessages timeout")), 3000))
-                        ]);
-                        console.log(`[Keyword Reply] Successfully forwarded message link: ${link}`);
-                      } catch (forwardErr: any) {
-                        console.warn(`[Keyword Reply] Primary forward invoke failed for link ${link}: ${forwardErr.message}. Trying client.forwardMessages fallback...`);
-                        try {
-                          await Promise.race([
-                            client.forwardMessages(message.peerId, {
-                              messages: [messageId],
-                              fromPeer: typeof fromPeer === "string" && /^-?\d+$/.test(fromPeer) ? BigInt(fromPeer) : fromPeer,
-                              topMsgId: replyInGeneral ? undefined : topMsgId,
-                            } as any),
-                            new Promise((_, reject) => setTimeout(() => reject(new Error("forwardMessages timeout")), 3000))
-                          ]);
-                          console.log(`[Keyword Reply] Successfully forwarded via fallback client.forwardMessages for link: ${link}`);
-                        } catch (fallbackErr: any) {
-                          const errMsg = `[Keyword Reply] Forwarding failed completely for link ${link}: ${fallbackErr.message}`;
-                          console.error(errMsg);
-                          await saveLog(errMsg, 'error', 'USERBOT', undefined, { link, error: fallbackErr.message }, accountId).catch(() => {});
-                        }
-                      }
-                    });
-                  } else {
-                    console.warn(`[Keyword Reply] Invalid message ID parsed from link: ${link}`);
-                  }
-                }
+                console.log(`[Keyword Reply] Dispatching ${normalizedLinks.length} target link(s) for keyword "${match.matchedWord}":`, normalizedLinks);
+                dispatchTasks.push(
+                  forwardLinksBatchToTopic(
+                    getAccountClient(accountId) || client,
+                    accountId,
+                    normalizedLinks,
+                    chatId || message.peerId,
+                    targetGroupId || chatId,
+                    replyInGeneral ? undefined : (topicId === 1 ? undefined : topicId),
+                    message.inputChat
+                  )
+                );
               }
-              
-              saveLog(`Auto-reply sent for keyword "${match.matchedWord}" in ${chatTitle} > ${topicName}`, 'info', 'USERBOT', undefined, { topicId, chatId, ruleId: kw._id }, accountId).catch(() => {});
 
-              // Ensure Reply History is refreshed for this keyword in topic / chat
-              incrementKeywordReplyCount(effectiveTopicId, chatId, kw._id, accountId, autoResetEnabled).catch(() => {});
+              if (dispatchTasks.length > 0) {
+                await Promise.allSettled(dispatchTasks);
+              }
+
+              saveLog(`Auto-reply sent for keyword "${match.matchedWord}" in ${chatTitle} > ${topicName}`, 'info', 'USERBOT', undefined, { topicId, chatId, ruleId: kw._id }, accountId).catch(() => {});
             } catch (err: any) {
               console.error(`UserBot failed to reply to keyword "${kw.keyword}":`, err);
               saveLog(`Failed to reply to keyword ${kw.keyword}: ${err.message}`, 'error', 'USERBOT', undefined, undefined, accountId).catch(() => {});
@@ -5819,11 +6497,13 @@ async function startServer() {
           if (success) {
             if (aiReply && aiReply !== "NO_REPLY") {
               console.log(`AI Reply generated: "${aiReply}"`);
-              await client.sendMessage(message.peerId, {
-                message: aiReply,
-                replyTo: replyTo,
+              const targetTopMsgId = replyInGeneral ? undefined : (topicId && topicId !== 1 ? topicId : undefined);
+              const liveClient = getAccountClient(accountId) || client;
+              await sendTopicSafeMessage(liveClient, message.inputChat || message.peerId, aiReply, {
+                replyTo: replyTo ?? targetTopMsgId,
+                topMsgId: targetTopMsgId,
               });
-              await saveLog(`AI Auto-Reply: "${aiReply}"`, 'info', 'USERBOT');
+              await saveLog(`AI Auto-Reply: "${aiReply}"`, 'info', 'USERBOT', undefined, { topicId }, accountId);
               
               // Notify frontend
               sendSseEvent('ai_reply', {
@@ -5924,11 +6604,14 @@ async function startServer() {
 
       const activeDoc = await getSetting("active_account_id");
       const activeAccountId = activeDoc?.value || 'default';
+      const allSessions = await Setting.find({ key: "session_string" }).lean();
+      const sessionAccountsSet = new Set(allSessions.filter((s: any) => s.value && s.value.trim()).map((s: any) => s.account_id || 'default'));
 
       // Enrich with live session data
       const enriched = accounts.map(acc => {
         const session = accountClients.get(acc.account_id);
-        const isClientActive = !!(session?.client?.connected || (acc.account_id === 'default' && userClient?.connected && cachedAuthStatus));
+        const hasSession = sessionAccountsSet.has(acc.account_id);
+        const isClientActive = !!(session?.client?.connected || hasSession || (acc.account_id === 'default' && userClient?.connected && cachedAuthStatus));
         const liveUser = session?.loginUser;
         return {
           id: acc.account_id,
@@ -6488,162 +7171,211 @@ async function startServer() {
 
   async function verifyAndConnectAccount(accId: string, forceReconnect: boolean = false): Promise<boolean> {
     verifyAndConnectAccountFn = verifyAndConnectAccount;
-    try {
-      const lastLogout = recentLogoutAt.get(accId) || 0;
-      if (Date.now() - lastLogout < 15000) {
-        return false;
-      }
-      const sessionDoc = await Setting.findOne({ key: "session_string", ...getAccountFilter(accId) });
-      const sessionString = sessionDoc?.value;
-      if (!sessionString) return false;
+    const key = accId || "default";
+    if (!forceReconnect && verifyInFlightMap.has(key)) {
+      return verifyInFlightMap.get(key)!;
+    }
 
-      const apiIdRaw = (await getSetting("api_id", accId))?.value || (await getSetting("api_id", "default"))?.value || process.env.TELEGRAM_API_ID || "34669075";
-      const apiHash = ((await getSetting("api_hash", accId))?.value || (await getSetting("api_hash", "default"))?.value || process.env.TELEGRAM_API_HASH || "b0f0ffda80d58bea235b2d232fbcbc79").trim();
-      const apiId = parseInt(apiIdRaw.trim(), 10);
-      
-      if (isNaN(apiId) || apiId <= 0 || !apiHash) {
-        console.warn(`[UserBot Background] Account "${accId}" invalid credentials.`);
-        return false;
-      }
+    const connectTask = (async (): Promise<boolean> => {
+      try {
+        const lastLogout = recentLogoutAt.get(accId) || 0;
+        if (Date.now() - lastLogout < 15000) {
+          return false;
+        }
+        // Never collide with an active in-progress interactive login for this account
+        const pendingLogin = accountAuthStates.get(accId);
+        if (pendingLogin?.isConnecting && pendingLogin?.connectingAt && Date.now() - pendingLogin.connectingAt < 60000) {
+          return false;
+        }
 
-      const currentSession = accountClients.get(accId);
-      let client = currentSession?.client || (accId === 'default' ? userClient : null);
+        const sessionDoc = await Setting.findOne({ key: "session_string", ...getAccountFilter(accId) });
+        const sessionString = sessionDoc?.value;
+        if (!sessionString) return false;
 
-      const sessionAge = currentSession?.sessionStartTime ? (Date.now() - currentSession.sessionStartTime) : 0;
-      const isTooOld = sessionAge > 2 * 60 * 60 * 1000; // Proactive refresh every 2 hours to prevent 6-7 hour TCP drop/sleep
+        const apiIdRaw = (await getSetting("api_id", accId))?.value || (await getSetting("api_id", "default"))?.value || process.env.TELEGRAM_API_ID || "34669075";
+        const apiHash = ((await getSetting("api_hash", accId))?.value || (await getSetting("api_hash", "default"))?.value || process.env.TELEGRAM_API_HASH || "b0f0ffda80d58bea235b2d232fbcbc79").trim();
+        const apiId = parseInt(apiIdRaw.trim(), 10);
+        
+        if (isNaN(apiId) || apiId <= 0 || !apiHash) {
+          console.warn(`[UserBot Background] Account "${accId}" invalid credentials.`);
+          return false;
+        }
 
-      if (client && client.connected && !forceReconnect && !isTooOld) {
-        try {
-          const livenessCheck = await Promise.race([
-            Promise.all([
-              client.isUserAuthorized().catch(() => false),
-              client.getMe().catch(() => null)
-            ]),
-            new Promise<any>((_, reject) => setTimeout(() => reject(new Error("PING_TIMEOUT")), 8000))
-          ]);
-          if (livenessCheck && livenessCheck[0] && livenessCheck[1]) {
+        const currentSession = accountClients.get(accId);
+        let client = currentSession?.client || (accId === 'default' ? userClient : null);
+
+        const sessionAge = currentSession?.sessionStartTime ? (Date.now() - currentSession.sessionStartTime) : 0;
+        const lastUpdateAt = lastUpdateReceivedAt.get(key) || currentSession?.sessionStartTime || 0;
+        const silentForMs = lastUpdateAt ? (Date.now() - lastUpdateAt) : 0;
+        const isSilentZombie = sessionAge > 30 * 60 * 1000 && silentForMs > 30 * 60 * 1000;
+        const isTooOld = sessionAge > 2 * 60 * 60 * 1000; // Proactive refresh every 2 hours to prevent 6-7 hour TCP drop/sleep
+
+        if (client && client.connected && !forceReconnect && !isTooOld && !isSilentZombie) {
+          // If socket is connected and received Telegram updates within last 90s, skip intrusive ping RPC
+          if (silentForMs > 0 && silentForMs < 90000) {
+            consecutivePingFailures.set(accId, 0);
             consecutiveAuthFailures.set(accId, 0);
             const targetGroupId = getCachedSetting("telegram_group_ids", accId) || getCachedSetting("telegram_group_ids", "default") || process.env.TELEGRAM_GROUP_ID || "";
             setupUserBotHandlers(client, targetGroupId, accId);
             return true;
           }
-        } catch (e) {
-          console.warn(`[UserBot Background] Stale or timed-out connection for "${accId}", reconnecting.`);
+          try {
+            const isAuth = await Promise.race([
+              client.isUserAuthorized().catch(() => false),
+              new Promise<boolean>((_, reject) => setTimeout(() => reject(new Error("PING_TIMEOUT")), 12000))
+            ]);
+            if (isAuth) {
+              consecutivePingFailures.set(accId, 0);
+              consecutiveAuthFailures.set(accId, 0);
+              const targetGroupId = getCachedSetting("telegram_group_ids", accId) || getCachedSetting("telegram_group_ids", "default") || process.env.TELEGRAM_GROUP_ID || "";
+              setupUserBotHandlers(client, targetGroupId, accId);
+              return true;
+            }
+          } catch (e) {
+            const pingFails = (consecutivePingFailures.get(accId) || 0) + 1;
+            consecutivePingFailures.set(accId, pingFails);
+            if (pingFails < 2 && client.connected) {
+              console.warn(`[UserBot Background] Slow ping for "${accId}" (${pingFails}/2), keeping active socket alive.`);
+              return true;
+            }
+            console.warn(`[UserBot Background] Stale or timed-out connection (${pingFails}/2) for "${accId}", reconnecting.`);
+          }
+        } else if (isSilentZombie) {
+          console.log(`[UserBot Background] Reconnecting silent update stream for "${accId}" (no updates in ${Math.round(silentForMs / 60000)}m).`);
+        } else if (isTooOld) {
+          console.log(`[UserBot Background] Proactively refreshing session for "${accId}" (age > 2 hours) to maintain 24/7 uptime.`);
         }
-      } else if (isTooOld) {
-        console.log(`[UserBot Background] Proactively refreshing session for "${accId}" (age > 2 hours) to maintain 24/7 uptime.`);
-      }
 
-      if (client) try { await client.disconnect().catch(() => {}); } catch (e) {}
+        consecutivePingFailures.set(accId, 0);
 
-      const devInfo = await getTelegramDevice(accId);
-      let newClient: TelegramClient;
-      try {
-        const clientWss = new TelegramClient(new StringSession(sessionString), apiId, apiHash, {
+        if (client) {
+          try { await client.disconnect().catch(() => {}); } catch (e) {}
+          try { await client.destroy().catch(() => {}); } catch (e) {}
+        }
+
+        const devInfo = await getTelegramDevice(accId);
+        const newClient = await connectTelegramClientWithFallback(sessionString, apiId, apiHash, devInfo, {
+          wssTimeoutMs: 12000,
+          tcpTimeoutMs: 18000,
           connectionRetries: 5,
           requestRetries: 5,
-          deviceModel: devInfo.deviceModel,
-          systemVersion: devInfo.systemVersion,
-          appVersion: devInfo.appVersion,
-          autoReconnect: true,
-          useWSS: true
+          floodSleepThreshold: 5
         });
-        try { clientWss.setLogLevel("none" as any); } catch (e) {}
-        await Promise.race([
-          clientWss.connect(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("CONNECT_TIMEOUT_WSS")), 30000))
-        ]);
-        newClient = clientWss;
-      } catch (wssErr) {
-        console.warn(`[UserBot Background] WSS connect timed out/failed for "${accId}", falling back to direct TCP...`);
-        const clientTcp = new TelegramClient(new StringSession(sessionString), apiId, apiHash, {
-          connectionRetries: 8,
-          requestRetries: 5,
-          deviceModel: devInfo.deviceModel,
-          systemVersion: devInfo.systemVersion,
-          appVersion: devInfo.appVersion,
-          autoReconnect: true,
-          useWSS: false
-        });
-        try { clientTcp.setLogLevel("none" as any); } catch (e) {}
-        await Promise.race([
-          clientTcp.connect(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("CONNECT_TIMEOUT")), 35000))
-        ]);
-        newClient = clientTcp;
-      }
 
-      try {
-        newClient.onError = async (err: any) => {
-          const errStr = String(err?.message || err);
-          if (errStr.includes("TIMEOUT")) return;
-          if (errStr.includes("AUTH_KEY_UNREGISTERED") || errStr.includes("401")) {
+        try {
+          newClient.onError = async (err: any) => {
+            if (isFatalTelegramAuthError(err)) {
+              const failures = (consecutiveAuthFailures.get(accId) || 0) + 1;
+              consecutiveAuthFailures.set(accId, failures);
+              console.warn(`[UserBot Auth] Fatal client error #${failures} for "${accId}":`, err?.errorMessage || err?.message || err);
+              if (failures >= 5) {
+                console.error(`[UserBot Auth] Confirmed invalid session for "${accId}". Deleting.`);
+                await deleteSetting("session_string", accId).catch(() => {});
+                accountClients.delete(accId);
+                if (accId === 'default') userClient = null;
+              }
+            }
+          };
+        } catch (e) {}
+
+        let isAuthorized = false;
+        let me: any = null;
+        let authCheckError: any = null;
+        try {
+          isAuthorized = await Promise.race([
+            newClient.isUserAuthorized(),
+            new Promise<boolean>((_, reject) => setTimeout(() => reject(new Error("AUTH_CHECK_TIMEOUT")), 12000))
+          ]);
+          if (!isAuthorized) {
+            // Double check with getMe() before assuming unauthorized, since MTProto DC sync can lag briefly
+            me = await Promise.race([
+              newClient.getMe(),
+              new Promise<any>((_, reject) => setTimeout(() => reject(new Error("GET_ME_TIMEOUT")), 8000))
+            ]).catch((err) => { authCheckError = err; return null; });
+            if (me) isAuthorized = true;
+          }
+        } catch (e: any) {
+          authCheckError = e;
+        }
+
+        if (isAuthorized) {
+          consecutiveAuthFailures.set(accId, 0);
+          if (!me) {
+            me = await newClient.getMe().catch(() => null);
+          }
+          const liveUser = me ? {
+            id: me.id.toString(),
+            firstName: me.firstName,
+            lastName: me.lastName,
+            username: me.username,
+            phone: me.phone
+          } : null;
+
+          if (liveUser) {
+            const tgName = [liveUser.firstName, liveUser.lastName].filter(Boolean).join(' ');
+            AccountProfile.findOneAndUpdate(
+              { account_id: accId },
+              {
+                telegram_name: tgName || liveUser.username || '',
+                telegram_username: liveUser.username || '',
+                ...(liveUser.phone ? { phone: liveUser.phone } : {}),
+                updated_at: new Date()
+              }
+            ).catch(() => {});
+          }
+
+          const startTime = Date.now();
+          lastUpdateReceivedAt.set(key, startTime);
+          accountClients.set(accId, {
+            accountId: accId,
+            client: newClient,
+            sessionStartTime: startTime,
+            loginUser: liveUser
+          });
+
+          if (accId === 'default') {
+            userClient = newClient;
+            sessionStartTime = startTime;
+            cachedAuthStatus = true;
+            lastAuthCheck = Date.now();
+          }
+
+          const targetGroupId = getCachedSetting("telegram_group_ids", accId) || getCachedSetting("telegram_group_ids", "default") || process.env.TELEGRAM_GROUP_ID || "";
+          setupUserBotHandlers(newClient, targetGroupId, accId);
+          populateClientEntityCache(newClient).catch(() => {});
+          if (triggerGlobalAutoScanFn) {
+            setTimeout(() => triggerGlobalAutoScanFn?.().catch(() => {}), 1500);
+          }
+          console.log(`[UserBot Background] Account "${accId}" connected.`);
+          return true;
+        } else {
+          try { await newClient.disconnect().catch(() => {}); } catch (e) {}
+          // Only increment failure counter if Telegram explicitly returned unauthorized or a confirmed fatal auth error (NEVER on network timeouts)
+          if (!authCheckError || isFatalTelegramAuthError(authCheckError)) {
             const failures = (consecutiveAuthFailures.get(accId) || 0) + 1;
             consecutiveAuthFailures.set(accId, failures);
-            if (failures >= 3) {
-              console.error(`[UserBot Auth] Session for "${accId}" invalid. Deleting.`);
+            console.warn(`[UserBot] Authorization check failed (${failures}/5) for "${accId}":`, authCheckError?.errorMessage || authCheckError?.message || "isUserAuthorized=false");
+            if (failures >= 5) {
+              console.error(`[UserBot] Session confirmed expired for "${accId}". Deleting.`);
               await deleteSetting("session_string", accId).catch(() => {});
               accountClients.delete(accId);
               if (accId === 'default') userClient = null;
             }
+          } else {
+            console.warn(`[UserBot] Transient auth check error for "${accId}" (preserving session):`, authCheckError?.message || authCheckError);
           }
-        };
-      } catch (e) {}
-
-      let isAuthorized = false;
-      try {
-        isAuthorized = await Promise.race([
-          newClient.isUserAuthorized().catch(() => false),
-          new Promise<boolean>((_, reject) => setTimeout(() => reject(new Error("AUTH_CHECK_TIMEOUT")), 10000))
-        ]);
-      } catch (e) {}
-
-      if (isAuthorized) {
-        consecutiveAuthFailures.set(accId, 0);
-        const me = await newClient.getMe().catch(() => null);
-        const liveUser = me ? {
-          id: me.id.toString(),
-          firstName: me.firstName,
-          lastName: me.lastName,
-          username: me.username,
-          phone: me.phone
-        } : null;
-
-        const startTime = Date.now();
-        accountClients.set(accId, {
-          accountId: accId,
-          client: newClient,
-          sessionStartTime: startTime,
-          loginUser: liveUser
-        });
-
-        if (accId === 'default') {
-          userClient = newClient;
-          sessionStartTime = startTime;
-          cachedAuthStatus = true;
-          lastAuthCheck = Date.now();
+          return false;
         }
-
-        const targetGroupId = getCachedSetting("telegram_group_ids", accId) || getCachedSetting("telegram_group_ids", "default") || process.env.TELEGRAM_GROUP_ID || "";
-        setupUserBotHandlers(newClient, targetGroupId, accId);
-        populateClientEntityCache(newClient).catch(() => {});
-        console.log(`[UserBot Background] Account "${accId}" connected.`);
-        return true;
-      } else {
-        const failures = (consecutiveAuthFailures.get(accId) || 0) + 1;
-        consecutiveAuthFailures.set(accId, failures);
-        if (failures >= 3) {
-          console.error(`[UserBot] Session expired for "${accId}". Deleting.`);
-          await deleteSetting("session_string", accId).catch(() => {});
-          accountClients.delete(accId);
-          if (accId === 'default') userClient = null;
-        }
+      } catch (err: any) {
+        console.error(`[UserBot Background] Error for "${accId}":`, err.message);
         return false;
+      } finally {
+        verifyInFlightMap.delete(key);
       }
-    } catch (err: any) {
-      console.error(`[UserBot Background] Error for "${accId}":`, err.message);
-      return false;
-    }
+    })();
+
+    verifyInFlightMap.set(key, connectTask);
+    return connectTask;
   }
 
   async function verifyAndConnectAllUserBots() {
@@ -6807,6 +7539,12 @@ async function startServer() {
       const aiPersona = (await getSetting("ai_persona", accountId))?.value || "";
       const geminiApiKeys = (await getSetting("gemini_api_keys", accountId))?.value || "[]";
       const replyInGeneral = (await getSetting("reply_in_general", accountId))?.value === "true";
+      const floodGuardEnabled = (await getSetting("flood_guard_enabled", accountId))?.value === "true";
+      const floodMaxMessages = parseInt((await getSetting("flood_max_messages", accountId))?.value || "3", 10);
+      const floodWindowSeconds = parseInt((await getSetting("flood_window_seconds", accountId))?.value || "30", 10);
+      const floodCooldownSeconds = parseInt((await getSetting("flood_cooldown_seconds", accountId))?.value || "120", 10);
+      const dailyReportEnabled = (await getSetting("daily_report_enabled", accountId))?.value === "true";
+      const dailyReportTime = (await getSetting("daily_report_time", accountId))?.value || "22:00";
       const lastLoginTime = (await getSetting("last_login_time", accountId))?.value || "";
       const targetGroupId = (await getSetting("telegram_group_ids", accountId))?.value || (accountId === 'default' ? process.env.TELEGRAM_GROUP_ID : "") || "";
       let session = accountClients.get(accountId);
@@ -6826,6 +7564,27 @@ async function startServer() {
       const apiId = (await getSetting("api_id", accountId))?.value || "";
       const apiHash = (await getSetting("api_hash", accountId))?.value || "";
       const defaultPhone = (await getSetting("default_phone", accountId))?.value || "";
+
+      let hasPendingAuth = false;
+      let pendingPhone = "";
+      if (!isUserBotConnected) {
+        try {
+          const memPending = accountAuthStates.get(accountId);
+          if (memPending?.phoneCodeHash && memPending?.phoneNumber) {
+            hasPendingAuth = true;
+            pendingPhone = memPending.phoneNumber;
+          } else {
+            const rawPending = (await getSetting("pending_auth_state", accountId))?.value;
+            if (rawPending) {
+              const p = JSON.parse(rawPending);
+              if (p?.phoneCodeHash && p?.phoneNumber && p?.createdAt && (Date.now() - p.createdAt < 15 * 60 * 1000)) {
+                hasPendingAuth = true;
+                pendingPhone = p.phoneNumber;
+              }
+            }
+          }
+        } catch (e) {}
+      }
 
       let loginUser = null;
       if (isUserBotConnected && client) {
@@ -6862,8 +7621,8 @@ async function startServer() {
             }
           } catch (e: any) {
             console.error("Error getting user info for account:", accountId, e);
-            if (e.message?.includes("AUTH_KEY_UNREGISTERED") || e.message?.includes("AUTH_KEY_DUPLICATED")) {
-              await handleAuthError(accountId);
+            if (isFatalTelegramAuthError(e) || String(e?.message || e).includes("AUTH_KEY_DUPLICATED")) {
+              await handleAuthError(accountId, e);
             }
           }
         }
@@ -6902,8 +7661,16 @@ async function startServer() {
         aiPersona,
         geminiApiKeys,
         replyInGeneral,
+        floodGuardEnabled,
+        floodMaxMessages,
+        floodWindowSeconds,
+        floodCooldownSeconds,
+        dailyReportEnabled,
+        dailyReportTime,
         isUserBotConnected,
-        sessionStartTime: session?.sessionStartTime || sessionStartTime,
+        hasPendingAuth,
+        pendingPhone,
+        sessionStartTime: session?.sessionStartTime || (accountId === 'default' ? sessionStartTime : null),
         lastLoginTime,
         apiId,
         apiHash,
@@ -7003,6 +7770,12 @@ async function startServer() {
       const aiPersona = (await getSetting("ai_persona", accountId))?.value || "";
       const geminiApiKeys = (await getSetting("gemini_api_keys", accountId))?.value || "[]";
       const replyInGeneral = (await getSetting("reply_in_general", accountId))?.value === "true";
+      const floodGuardEnabled = (await getSetting("flood_guard_enabled", accountId))?.value === "true";
+      const floodMaxMessages = parseInt((await getSetting("flood_max_messages", accountId))?.value || "3", 10);
+      const floodWindowSeconds = parseInt((await getSetting("flood_window_seconds", accountId))?.value || "30", 10);
+      const floodCooldownSeconds = parseInt((await getSetting("flood_cooldown_seconds", accountId))?.value || "120", 10);
+      const dailyReportEnabled = (await getSetting("daily_report_enabled", accountId))?.value === "true";
+      const dailyReportTime = (await getSetting("daily_report_time", accountId))?.value || "22:00";
       const lastLoginTime = (await getSetting("last_login_time", accountId))?.value || "";
       const targetGroupId = (await getSetting("telegram_group_ids", accountId))?.value || (accountId === 'default' ? process.env.TELEGRAM_GROUP_ID : "") || "";
       
@@ -7024,6 +7797,27 @@ async function startServer() {
       const apiHash = (await getSetting("api_hash", accountId))?.value || "";
       const defaultPhone = (await getSetting("default_phone", accountId))?.value || "";
 
+      let hasPendingAuth = false;
+      let pendingPhone = "";
+      if (!isUserBotConnected) {
+        try {
+          const memPending = accountAuthStates.get(accountId);
+          if (memPending?.phoneCodeHash && memPending?.phoneNumber) {
+            hasPendingAuth = true;
+            pendingPhone = memPending.phoneNumber;
+          } else {
+            const rawPending = (await getSetting("pending_auth_state", accountId))?.value;
+            if (rawPending) {
+              const p = JSON.parse(rawPending);
+              if (p?.phoneCodeHash && p?.phoneNumber && p?.createdAt && (Date.now() - p.createdAt < 15 * 60 * 1000)) {
+                hasPendingAuth = true;
+                pendingPhone = p.phoneNumber;
+              }
+            }
+          }
+        } catch (e) {}
+      }
+
       let loginUser = session?.loginUser || null;
 
       // Accounts formatting
@@ -7038,7 +7832,7 @@ async function startServer() {
       }
       const activeAccountId = activeDoc?.value || 'default';
       const allSessions = await Setting.find({ key: "session_string" }).lean();
-      const sessionAccountsSet = new Set(allSessions.map((s: any) => s.account_id || 'default'));
+      const sessionAccountsSet = new Set(allSessions.filter((s: any) => s.value && s.value.trim()).map((s: any) => s.account_id || 'default'));
 
       const enrichedAccounts = accountsList.map((acc: any) => {
         const accSession = accountClients.get(acc.account_id);
@@ -7119,8 +7913,16 @@ async function startServer() {
         aiPersona,
         geminiApiKeys,
         replyInGeneral,
+        floodGuardEnabled,
+        floodMaxMessages,
+        floodWindowSeconds,
+        floodCooldownSeconds,
+        dailyReportEnabled,
+        dailyReportTime,
         isUserBotConnected,
-        sessionStartTime: session?.sessionStartTime || sessionStartTime,
+        hasPendingAuth,
+        pendingPhone,
+        sessionStartTime: session?.sessionStartTime || (accountId === 'default' ? sessionStartTime : null),
         lastLoginTime,
         apiId,
         apiHash,
@@ -7222,6 +8024,12 @@ async function startServer() {
         photoReplyMessage2EndTime,
         targetGroupId,
         telegramBotToken,
+        floodGuardEnabled,
+        floodMaxMessages,
+        floodWindowSeconds,
+        floodCooldownSeconds,
+        dailyReportEnabled,
+        dailyReportTime,
         globalApprovalMode, appLogo } = req.body;
       const promises: Promise<any>[] = [];
       if (typeof autoReply === "string") promises.push(setSetting("auto_reply", autoReply, accountId));
@@ -7254,6 +8062,14 @@ async function startServer() {
       if (typeof photoReplyMessage2EndTime === "string") promises.push(setSetting("photo_reply_message_2_end_time", photoReplyMessage2EndTime, accountId));
       if (typeof targetGroupId !== "undefined") promises.push(setSetting("telegram_group_ids", String(targetGroupId), accountId));
       if (typeof globalApprovalMode !== "undefined") promises.push(setSetting("global_approval_mode", String(globalApprovalMode), accountId));
+      if (typeof floodGuardEnabled !== "undefined") promises.push(setSetting("flood_guard_enabled", String(!!floodGuardEnabled), accountId));
+      if (typeof floodMaxMessages !== "undefined") promises.push(setSetting("flood_max_messages", String(Math.max(2, Number(floodMaxMessages) || 3)), accountId));
+      if (typeof floodWindowSeconds !== "undefined") promises.push(setSetting("flood_window_seconds", String(Math.max(5, Number(floodWindowSeconds) || 30)), accountId));
+      if (typeof floodCooldownSeconds !== "undefined") promises.push(setSetting("flood_cooldown_seconds", String(Math.max(10, Number(floodCooldownSeconds) || 120)), accountId));
+      if (typeof dailyReportEnabled !== "undefined") promises.push(setSetting("daily_report_enabled", String(!!dailyReportEnabled), accountId));
+      if (typeof dailyReportTime === "string" && /^\d{2}:\d{2}$/.test(dailyReportTime.trim())) {
+        promises.push(setSetting("daily_report_time", dailyReportTime.trim(), accountId));
+      }
       if (typeof appLogo !== "undefined") {
         promises.push(setSetting("app_logo", String(appLogo), accountId));
         if (accountId !== "default") {
@@ -7285,12 +8101,26 @@ async function startServer() {
         }
       }
       
-      await saveLog("Settings updated", 'info', 'API', '/api/settings', { autoReply, delaySeconds, keywordDelaySeconds, apiId, systemPaused, photoReplyEnabled, photoReplyMessage2Enabled, photoReplyMax, notificationSoundEnabled, notificationSoundType, topicIcon, topicRenameEmoji, topicRenameKeywords, topicRenameMatchMode, autoResetKeywords, autoBlockKeywords, aiModeEnabled, replyInGeneral, photoReplyMessage2StartTime, photoReplyMessage2EndTime }, accountId);
+      await saveLog("Settings updated", 'info', 'API', '/api/settings', { autoReply, delaySeconds, keywordDelaySeconds, apiId, systemPaused, photoReplyEnabled, photoReplyMessage2Enabled, photoReplyMax, notificationSoundEnabled, notificationSoundType, topicIcon, topicRenameEmoji, topicRenameKeywords, topicRenameMatchMode, autoResetKeywords, autoBlockKeywords, aiModeEnabled, replyInGeneral, photoReplyMessage2StartTime, photoReplyMessage2EndTime, floodGuardEnabled, floodMaxMessages, floodWindowSeconds, floodCooldownSeconds, dailyReportEnabled, dailyReportTime }, accountId);
       res.json({ success: true });
     } catch (err: any) {
       console.error("Error in /api/settings:", err);
       await saveLog(err.message, 'error', 'API', '/api/settings', req.body);
       res.status(500).json({ error: `[POST /api/settings] ${err.message}` });
+    }
+  });
+
+  // Feature #5: Manual trigger for Daily Summary Report
+  app.post("/api/daily-report/send-now", async (req, res) => {
+    try {
+      const accountId = getAccountId(req);
+      const result = await sendDailySummaryReport(accountId, true);
+      if (!result.success) {
+        return res.status(400).json({ success: false, error: result.error, reportData: result.reportData });
+      }
+      res.json({ success: true, sentCount: result.sentCount, reportData: result.reportData });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 
@@ -7514,13 +8344,14 @@ async function startServer() {
 
   app.post("/api/keywords", async (req, res) => {
     const accountId = getAccountId(req);
-    const { id, keyword, keywords, reply, photo, message_link, message_links, max_replies, cooldown_minutes, match_mode, ai_reply_enabled, approval_mode, blocked_users, blocked_user_keywords, notify_on_hit, target_groups } = req.body;
+    const { id, keyword, keywords, reply, photo, message_link, message_links, max_replies, cooldown_minutes, match_mode, ai_reply_enabled, approval_mode, blocked_users, blocked_user_keywords, negative_keywords, notify_on_hit, target_groups } = req.body;
     try {
       // Ensure keywords is an array
       const keywordsArray = Array.isArray(keywords) ? keywords : (keyword ? [keyword] : []);
       const targetGroupsArray = Array.isArray(target_groups) ? target_groups : [];
       const blockedUsersArray = Array.isArray(blocked_users) ? blocked_users : (typeof blocked_users === 'string' ? blocked_users.split(',').map(s => s.trim()).filter(Boolean) : []);
       const blockedUserKeywordsArray = Array.isArray(blocked_user_keywords) ? blocked_user_keywords.map((w: any) => String(w || "").trim()).filter(Boolean) : (typeof blocked_user_keywords === 'string' ? blocked_user_keywords.split(',').map(s => s.trim()).filter(Boolean) : []);
+      const negativeKeywordsArray = Array.isArray(negative_keywords) ? negative_keywords.map((w: any) => String(w || "").trim()).filter(Boolean) : (typeof negative_keywords === 'string' ? negative_keywords.split(',').map(s => s.trim()).filter(Boolean) : []);
       
       const updateData: any = { 
         keyword, // Keep legacy
@@ -7536,6 +8367,7 @@ async function startServer() {
         approval_mode: !!approval_mode,
         blocked_users: blockedUsersArray,
         blocked_user_keywords: blockedUserKeywordsArray,
+        negative_keywords: negativeKeywordsArray,
         notify_on_hit: !!notify_on_hit,
         target_groups: targetGroupsArray,
       };
@@ -7599,6 +8431,9 @@ async function startServer() {
       }
       if (typeof req.body.blocked_user_keywords !== 'undefined') {
         updateData.blocked_user_keywords = Array.isArray(req.body.blocked_user_keywords) ? req.body.blocked_user_keywords.map((w: any) => String(w || "").trim()).filter(Boolean) : String(req.body.blocked_user_keywords).split(',').map(s => s.trim()).filter(Boolean);
+      }
+      if (typeof req.body.negative_keywords !== 'undefined') {
+        updateData.negative_keywords = Array.isArray(req.body.negative_keywords) ? req.body.negative_keywords.map((w: any) => String(w || "").trim()).filter(Boolean) : String(req.body.negative_keywords).split(',').map(s => s.trim()).filter(Boolean);
       }
       await Keyword.findByIdAndUpdate(req.params.id, updateData).catch(() => {});
       await refreshKeywordCache();
@@ -7781,6 +8616,7 @@ async function startServer() {
             const messageLinksSame = areArraysEqual(existingKw.message_links || [], kw.message_links || []);
             const blockedUsersSame = areArraysEqual(existingKw.blocked_users || [], kw.blocked_users || []);
             const blockedUserKeywordsSame = areArraysEqual(existingKw.blocked_user_keywords || [], kw.blocked_user_keywords || []);
+            const negativeKeywordsSame = areArraysEqual(existingKw.negative_keywords || [], kw.negative_keywords || []);
             
             const isSame = 
               existingKw.keyword === kwIdentifier &&
@@ -7797,7 +8633,8 @@ async function startServer() {
               targetGroupsSame &&
               messageLinksSame &&
               blockedUsersSame &&
-              blockedUserKeywordsSame;
+              blockedUserKeywordsSame &&
+              negativeKeywordsSame;
 
             if (isSame) {
               // Exact match found - skip writing to database for efficiency and zero duplication
@@ -7820,6 +8657,7 @@ async function startServer() {
               approval_mode: !!kw.approval_mode,
               blocked_users: Array.isArray(kw.blocked_users) ? kw.blocked_users : [],
               blocked_user_keywords: Array.isArray(kw.blocked_user_keywords) ? kw.blocked_user_keywords : [],
+              negative_keywords: Array.isArray(kw.negative_keywords) ? kw.negative_keywords : [],
               notify_on_hit: !!kw.notify_on_hit,
               target_groups: kw.target_groups || [],
               enabled: kw.enabled !== undefined ? kw.enabled : true,
@@ -7943,8 +8781,8 @@ async function startServer() {
   app.post("/api/auth/send-code", async (req, res) => {
     const accountId = getAccountId(req);
     let { phone, apiId: bodyApiId, apiHash: bodyApiHash } = req.body;
-    let apiIdRaw = (bodyApiId ? String(bodyApiId) : null) || (await getSetting("api_id", accountId))?.value || "";
-    let apiHash = (bodyApiHash ? String(bodyApiHash) : null) || (await getSetting("api_hash", accountId))?.value || "";
+    let apiIdRaw = (bodyApiId ? String(bodyApiId) : null) || (await getSetting("api_id", accountId))?.value || (await getSetting("api_id", "default"))?.value || process.env.TELEGRAM_API_ID || "";
+    let apiHash = (bodyApiHash ? String(bodyApiHash) : null) || (await getSetting("api_hash", accountId))?.value || (await getSetting("api_hash", "default"))?.value || process.env.TELEGRAM_API_HASH || "";
 
     // Trim whitespace
     apiIdRaw = apiIdRaw.trim();
@@ -7990,7 +8828,7 @@ async function startServer() {
     console.log(`Attempting login for account ${accountId} with phone: ${phone}, API ID: ${apiId} (Hash length: ${apiHash.length})`);
 
     const authState = accountAuthStates.get(accountId) || {};
-    const isStaleConnecting = authState.isConnecting && authState.connectingAt && (Date.now() - authState.connectingAt > 30000);
+    const isStaleConnecting = authState.isConnecting && authState.connectingAt && (Date.now() - authState.connectingAt > 20000);
     if ((authState.isConnecting && !isStaleConnecting) || (accountId === 'default' && isConnecting && !isStaleConnecting)) {
       return res.status(429).json({ error: "Connection already in progress. Please wait a few seconds." });
     }
@@ -8021,39 +8859,13 @@ async function startServer() {
       }
 
       const devInfo = await getTelegramDevice(accountId);
-      let client: TelegramClient;
-      try {
-        const clientWss = new TelegramClient(new StringSession(""), apiId, apiHash, {
-          connectionRetries: 5,
-          deviceModel: devInfo.deviceModel,
-          systemVersion: devInfo.systemVersion,
-          appVersion: devInfo.appVersion,
-          autoReconnect: true,
-          useWSS: true,
-        });
-        try { clientWss.setLogLevel("none" as any); } catch (e) {}
-        await Promise.race([
-          clientWss.connect(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT connecting to Telegram WSS")), 30000))
-        ]);
-        client = clientWss;
-      } catch (wssErr) {
-        console.warn(`[UserBot Auth] WSS connect timed out/failed, falling back to direct TCP...`);
-        const clientTcp = new TelegramClient(new StringSession(""), apiId, apiHash, {
-          connectionRetries: 5,
-          deviceModel: devInfo.deviceModel,
-          systemVersion: devInfo.systemVersion,
-          appVersion: devInfo.appVersion,
-          autoReconnect: true,
-          useWSS: false,
-        });
-        try { clientTcp.setLogLevel("none" as any); } catch (e) {}
-        await Promise.race([
-          clientTcp.connect(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT connecting to Telegram TCP")), 35000))
-        ]);
-        client = clientTcp;
-      }
+      let client = await connectTelegramClientWithFallback("", apiId, apiHash, devInfo, {
+        wssTimeoutMs: 9000,
+        tcpTimeoutMs: 13000,
+        connectionRetries: 4,
+        requestRetries: 4,
+        floodSleepThreshold: 5
+      });
 
       try {
         client.onError = async (err: any) => {
@@ -8064,7 +8876,44 @@ async function startServer() {
         };
       } catch (e) {}
 
-      const result = await client.sendCode({ apiId, apiHash }, phone);
+      let result: any;
+      try {
+        result = await Promise.race([
+          client.sendCode({ apiId, apiHash }, phone),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("SEND_CODE_TIMEOUT")), 18000))
+        ]);
+      } catch (sendErr: any) {
+        const sendErrMsg = String(sendErr?.errorMessage || sendErr?.message || sendErr || "");
+        // During DC migration (e.g. +91 -> DC5), WSS sockets can stall; retry cleanly over direct TCP
+        if (sendErrMsg.includes("TIMEOUT") || sendErrMsg.includes("NETWORK") || sendErrMsg.includes("CONNECTION") || sendErrMsg.includes("SOCKET")) {
+          console.warn(`[UserBot Auth] sendCode failed over initial transport (${sendErrMsg}), retrying over direct TCP...`);
+          try { await client.disconnect().catch(() => {}); } catch (e) {}
+          try { await client.destroy().catch(() => {}); } catch (e) {}
+          const tcpClient = new TelegramClient(new StringSession(""), apiId, apiHash, {
+            connectionRetries: 5,
+            requestRetries: 4,
+            deviceModel: devInfo.deviceModel,
+            systemVersion: devInfo.systemVersion,
+            appVersion: devInfo.appVersion,
+            autoReconnect: true,
+            useWSS: false,
+          });
+          try { tcpClient.setLogLevel("none" as any); } catch (e) {}
+          try { tcpClient.onError = async () => {}; } catch (e) {}
+          await Promise.race([
+            tcpClient.connect(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT connecting to Telegram TCP")), 14000))
+          ]);
+          client = tcpClient;
+          result = await Promise.race([
+            client.sendCode({ apiId, apiHash }, phone),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("SEND_CODE_TCP_TIMEOUT")), 18000))
+          ]);
+        } else {
+          throw sendErr;
+        }
+      }
+
       const tempSessionString = (client.session as StringSession).save() || "";
       
       accountAuthStates.set(accountId, {
@@ -8171,10 +9020,13 @@ async function startServer() {
               new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT")), 10000))
             ]);
           }
-          const resendResult: any = await client.invoke(new Api.auth.ResendCode({
-            phoneNumber: targetPhone,
-            phoneCodeHash: currentHash,
-          }));
+          const resendResult: any = await Promise.race([
+            client.invoke(new Api.auth.ResendCode({
+              phoneNumber: targetPhone,
+              phoneCodeHash: currentHash,
+            })),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT")), 12000))
+          ]);
 
           if (resendResult && resendResult.phoneCodeHash) {
             accountAuthStates.set(accountId, {
@@ -8206,15 +9058,8 @@ async function startServer() {
       }
 
       // Fallback: Re-issue sendCode using saved or provided credentials
-      let apiIdRaw = req.body.apiId || persistedAuth?.apiId || (await getSetting("api_id", accountId))?.value;
-      let apiHash = req.body.apiHash || persistedAuth?.apiHash || (await getSetting("api_hash", accountId))?.value;
-
-      if (!apiIdRaw || !apiHash) {
-        if (accountId === 'default') {
-          apiIdRaw = apiIdRaw || process.env.TELEGRAM_API_ID || "37119058";
-          apiHash = apiHash || process.env.TELEGRAM_API_HASH || "b0f0ffda80d58bea235b2d232fbcbc79";
-        }
-      }
+      let apiIdRaw = req.body.apiId || persistedAuth?.apiId || (await getSetting("api_id", accountId))?.value || (await getSetting("api_id", "default"))?.value || process.env.TELEGRAM_API_ID;
+      let apiHash = req.body.apiHash || persistedAuth?.apiHash || (await getSetting("api_hash", accountId))?.value || (await getSetting("api_hash", "default"))?.value || process.env.TELEGRAM_API_HASH;
 
       const apiId = parseInt(String(apiIdRaw || ""), 10);
       if (!apiId || isNaN(apiId) || !apiHash) {
@@ -8228,26 +9073,21 @@ async function startServer() {
       }
 
       let activeClient = client;
-      if (!activeClient) {
+      if (!activeClient || !activeClient.connected) {
         const devInfo = await getTelegramDevice(accountId);
-        activeClient = new TelegramClient(new StringSession(persistedAuth?.tempSessionString || ""), apiId, String(apiHash).trim(), {
-          connectionRetries: 5,
-          deviceModel: devInfo.deviceModel,
-          systemVersion: devInfo.systemVersion,
-          appVersion: devInfo.appVersion,
-          autoReconnect: true,
-          useWSS: true,
-        });
-        try { activeClient.setLogLevel("none" as any); } catch (e) {}
-      }
-      if (!activeClient.connected) {
-        await Promise.race([
-          activeClient.connect(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT connecting to Telegram")), 15000))
-        ]);
+        activeClient = await connectTelegramClientWithFallback(
+          persistedAuth?.tempSessionString || "",
+          apiId,
+          String(apiHash).trim(),
+          devInfo,
+          { wssTimeoutMs: 9000, tcpTimeoutMs: 13000 }
+        );
       }
 
-      const result = await activeClient.sendCode({ apiId, apiHash: String(apiHash).trim() }, cleanPhone);
+      const result = await Promise.race([
+        activeClient.sendCode({ apiId, apiHash: String(apiHash).trim() }, cleanPhone),
+        new Promise<any>((_, reject) => setTimeout(() => reject(new Error("TIMEOUT")), 18000))
+      ]);
       const tempSessionString = (activeClient.session as StringSession).save() || "";
 
       accountAuthStates.set(accountId, {
@@ -8300,29 +9140,23 @@ async function startServer() {
       } catch (e) {}
     }
 
-    let client = session?.client || authState?.client || (accountId === 'default' ? userClient : null);
-    const currentPhone = session?.phoneNumber || authState?.phoneNumber || persistedAuth?.phoneNumber || (accountId === 'default' ? phoneNumber : null);
-    const currentHash = session?.phoneCodeHash || authState?.phoneCodeHash || persistedAuth?.phoneCodeHash || (accountId === 'default' ? phoneCodeHash : null);
+    // ALWAYS prefer authState.client (exact MTProto key that called sendCode) over any stale session client
+    let client = authState?.client || session?.client || (accountId === 'default' ? userClient : null);
+    const currentPhone = authState?.phoneNumber || persistedAuth?.phoneNumber || session?.phoneNumber || (accountId === 'default' ? phoneNumber : null);
+    const currentHash = authState?.phoneCodeHash || persistedAuth?.phoneCodeHash || session?.phoneCodeHash || (accountId === 'default' ? phoneCodeHash : null);
 
-    // Reconstruct TelegramClient from persisted pending_auth_state if Cloud Run restarted/switched container during OTP entry
+    // Reconstruct TelegramClient from persisted pending_auth_state if mobile switched apps or container restarted during OTP entry
     if (!client && persistedAuth?.phoneCodeHash && persistedAuth?.phoneNumber && persistedAuth?.apiId && persistedAuth?.apiHash) {
       try {
         const devInfo = await getTelegramDevice(accountId);
-        client = new TelegramClient(
-          new StringSession(persistedAuth.tempSessionString || ""),
+        client = await connectTelegramClientWithFallback(
+          persistedAuth.tempSessionString || "",
           Number(persistedAuth.apiId),
           String(persistedAuth.apiHash).trim(),
-          {
-            connectionRetries: 5,
-            deviceModel: devInfo.deviceModel,
-            systemVersion: devInfo.systemVersion,
-            appVersion: devInfo.appVersion,
-            autoReconnect: true,
-            useWSS: true,
-          }
+          devInfo,
+          { wssTimeoutMs: 9000, tcpTimeoutMs: 13000 }
         );
         try {
-          client.setLogLevel("none" as any);
           client.onError = async (err: any) => {
             if (err?.message?.includes("TIMEOUT") || String(err).includes("TIMEOUT")) return;
           };
@@ -8345,10 +9179,27 @@ async function startServer() {
     try {
       recentLogoutAt.delete(accountId);
       if (!client.connected) {
-        await Promise.race([
-          client.connect(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT reconnecting to Telegram")), 15000))
-        ]);
+        try {
+          await Promise.race([
+            client.connect(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT reconnecting to Telegram")), 12000))
+          ]);
+        } catch (connErr) {
+          // If WSS client reconnect failed, recreate over TCP using saved auth tempSessionString
+          const devInfo = await getTelegramDevice(accountId);
+          const tempSess = (client.session as StringSession)?.save?.() || persistedAuth?.tempSessionString || "";
+          const apiIdRaw = (await getSetting("api_id", accountId))?.value || String(persistedAuth?.apiId || "") || (await getSetting("api_id", "default"))?.value || "34669075";
+          const apiHash = ((await getSetting("api_hash", accountId))?.value || String(persistedAuth?.apiHash || "") || (await getSetting("api_hash", "default"))?.value || "b0f0ffda80d58bea235b2d232fbcbc79").trim();
+          const apiId = parseInt(apiIdRaw.trim(), 10);
+          try { await client.disconnect().catch(() => {}); } catch (e) {}
+          client = await connectTelegramClientWithFallback(tempSess, apiId, apiHash, devInfo, { wssTimeoutMs: 8000, tcpTimeoutMs: 12000 });
+          accountAuthStates.set(accountId, {
+            phoneCodeHash: currentHash,
+            phoneNumber: currentPhone,
+            isConnecting: false,
+            client
+          });
+        }
       }
 
       try {
@@ -8360,12 +9211,13 @@ async function startServer() {
           })
         );
       } catch (err: any) {
-        if (err.errorMessage === "SESSION_PASSWORD_NEEDED") {
+        const errCode = String(err?.errorMessage || err?.message || "");
+        if (errCode.includes("SESSION_PASSWORD_NEEDED")) {
           if (!password) {
             return res.status(401).json({ error: "2FA Password required" });
           }
-          const apiIdRaw = (await getSetting("api_id", accountId))?.value || String(persistedAuth?.apiId || "");
-          const apiHash = ((await getSetting("api_hash", accountId))?.value || String(persistedAuth?.apiHash || "")).trim();
+          const apiIdRaw = (await getSetting("api_id", accountId))?.value || String(persistedAuth?.apiId || "") || (await getSetting("api_id", "default"))?.value || process.env.TELEGRAM_API_ID || "34669075";
+          const apiHash = ((await getSetting("api_hash", accountId))?.value || String(persistedAuth?.apiHash || "") || (await getSetting("api_hash", "default"))?.value || process.env.TELEGRAM_API_HASH || "b0f0ffda80d58bea235b2d232fbcbc79").trim();
           const apiId = parseInt(apiIdRaw.trim(), 10);
           
           await client.signInWithPassword({ apiId, apiHash }, {
@@ -8402,8 +9254,24 @@ async function startServer() {
           };
         }
       } catch (e) {}
+
+      if (liveUser) {
+        try {
+          const tgName = [liveUser.firstName, liveUser.lastName].filter(Boolean).join(' ');
+          await AccountProfile.findOneAndUpdate(
+            { account_id: accountId },
+            {
+              telegram_name: tgName || liveUser.username || '',
+              telegram_username: liveUser.username || '',
+              phone: liveUser.phone || currentPhone.replace(/^\+/, '') || '',
+              updated_at: new Date()
+            }
+          );
+        } catch (syncErr) {}
+      }
       
       const startTime = Date.now();
+      lastUpdateReceivedAt.set(accountId || "default", startTime);
       if (accountId === 'default') {
         sessionStartTime = startTime;
         userClient = client;
@@ -8420,8 +9288,16 @@ async function startServer() {
 
       const targetGroupId = (await getSetting("telegram_group_ids", accountId))?.value || (accountId === 'default' ? process.env.TELEGRAM_GROUP_ID : "") || "";
       setupUserBotHandlers(client, targetGroupId, accountId);
+      populateClientEntityCache(client).catch(() => {});
       await saveLog(`UserBot signed in: ${currentPhone}`, 'info', 'API', '/api/auth/signin', undefined, accountId);
-      res.json({ success: true });
+      res.json({
+        success: true,
+        isUserBotConnected: true,
+        loginUser: liveUser,
+        sessionStartTime: startTime,
+        lastLoginTime: now,
+        phone: currentPhone
+      });
     } catch (err: any) {
       if (err.errorMessage === "PHONE_CODE_INVALID" || err.message?.includes("PHONE_CODE_INVALID")) {
         return res.status(400).json({ error: "Invalid verification code. Please check the code sent to your Telegram app." });
@@ -8622,27 +9498,31 @@ async function startServer() {
               const topic = filteredTopics[i];
               const destChatId = topic.chat_id || groupId;
               try {
-                const peer = await getCachedInputEntity(client, destChatId, accountId);
-                await client.sendMessage(peer, {
-                  message,
-                  replyTo: topic.telegram_topic_id
-                });
+                await enqueueTelegramTask(accountId, async () => {
+                  const peer = await getCachedInputEntity(client, destChatId, accountId);
+                  await client.sendMessage(peer, {
+                    message,
+                    replyTo: topic.telegram_topic_id
+                  });
+                }, false);
                 broadcastStatus.current = i + 1;
                 sendSseEvent('broadcast_update', { ...broadcastStatus, accountId });
               } catch (err: any) {
-                const waitMatch = err.message.match(/A wait of (\d+) seconds is required/);
+                const waitMatch = err.message.match(/A wait of (\d+) seconds is required/) || err.message.match(/FLOOD_WAIT_(\d+)/i);
                 if (waitMatch) {
-                  const waitTime = parseInt(waitMatch[1], 10);
+                  const waitTime = Math.min(parseInt(waitMatch[1], 10), 120);
                   console.warn(`Flood wait: Waiting for ${waitTime} seconds for topic ${topic.telegram_topic_id}...`);
                   await saveLog(`Flood wait: Waiting for ${waitTime} seconds for topic ${topic.telegram_topic_id}`, 'warn', 'API', '/api/broadcast', undefined, accountId);
                   await new Promise(resolve => setTimeout(resolve, waitTime * 1000));
                   
                   try {
-                    const peer = await getCachedInputEntity(client, destChatId, accountId);
-                    await client.sendMessage(peer, {
-                      message,
-                      replyTo: topic.telegram_topic_id
-                    });
+                    await enqueueTelegramTask(accountId, async () => {
+                      const peer = await getCachedInputEntity(client, destChatId, accountId);
+                      await client.sendMessage(peer, {
+                        message,
+                        replyTo: topic.telegram_topic_id
+                      });
+                    }, false);
                     broadcastStatus.current = i + 1;
                     sendSseEvent('broadcast_update', { ...broadcastStatus, accountId });
                   } catch (retryErr: any) {
@@ -8655,7 +9535,7 @@ async function startServer() {
                 }
               }
 
-              await new Promise(resolve => setTimeout(resolve, 50));
+              await new Promise(resolve => setTimeout(resolve, 120));
             }
 
             if (!broadcastCancelled) {
@@ -8782,9 +9662,8 @@ async function startServer() {
       for (const kw of accountKeywords) {
         if (kw.enabled === false) continue;
 
-        if (kw.target_groups && kw.target_groups.length > 0) {
-          const allowedGroups = kw.target_groups.map((g: string) => String(g).replace("-100", "").trim());
-          if (!allowedGroups.includes(normalizedGroupId)) continue;
+        if (!isRuleTargetedAtChat(kw, currentGroupId, topicName)) {
+          continue;
         }
 
         const ruleId = kw._id.toString();
@@ -8797,6 +9676,8 @@ async function startServer() {
           const lastReplyAt = cooldownMap[countKey] || 0;
           if (lastReplyAt > 0 && (now - lastReplyAt) / 60 < kw.cooldown_minutes) continue;
         }
+
+        if (hasNegativeKeywordMatch(text, kw.negative_keywords)) continue;
 
         const triggerWords = [...(kw.keywords || [])];
         if (kw.keyword && !triggerWords.includes(kw.keyword)) {
@@ -8863,7 +9744,9 @@ async function startServer() {
       const peerId = trigger.chat_id;
       const topMsgId = trigger.topic_id === 1 ? undefined : trigger.topic_id;
       const replyToMsgId = trigger.message_id;
-      const replyTo = replyInGeneral ? undefined : (topMsgId || replyToMsgId);
+      const targetTopMsgId = replyInGeneral ? undefined : topMsgId;
+      const targetReplyTo = replyInGeneral ? undefined : (replyToMsgId || topMsgId);
+      const fallbackReplyTo = replyInGeneral ? undefined : topMsgId;
 
       const normalizedPeerId = String(peerId).replace("-100", "");
       if (isTopicBlocked(Number(normalizedPeerId), accountId)) {
@@ -8878,14 +9761,19 @@ async function startServer() {
         return { success: false, error: "Cannot reply to a blocked topic" };
       }
 
-      if (topMsgId) {
-        const maxReplies = kw.max_replies !== undefined && kw.max_replies !== null ? Number(kw.max_replies) : 0;
-        const currentCount = await getKeywordReplyCount(topMsgId, trigger.chat_id, kw._id, accountId, autoResetEnabled !== false);
-        if (maxReplies > 0 && currentCount >= maxReplies) {
-          trigger.processed = true;
-          await trigger.save();
-          return { success: false, error: `Max replies (${maxReplies}) reached for this topic` };
-        }
+      const effectiveTopicId = (trigger.topic_id === undefined || trigger.topic_id === null || isNaN(Number(trigger.topic_id)) || Number(trigger.topic_id) === 1) ? 0 : Number(trigger.topic_id);
+      const maxReplies = kw.max_replies !== undefined && kw.max_replies !== null ? Number(kw.max_replies) : 0;
+      const currentCount = await getKeywordReplyCount(effectiveTopicId, trigger.chat_id, kw._id, accountId, autoResetEnabled !== false);
+      if (maxReplies > 0 && currentCount >= maxReplies) {
+        trigger.processed = true;
+        await trigger.save();
+        return { success: false, error: `Max replies (${maxReplies}) reached for this topic` };
+      }
+
+      if (await isKeywordInCooldown(effectiveTopicId, trigger.chat_id, kw, accountId)) {
+        trigger.processed = true;
+        await trigger.save();
+        return { success: false, error: `Keyword in cooldown for this topic` };
       }
 
       if (kw.approval_mode) {
@@ -8894,7 +9782,7 @@ async function startServer() {
           chat_id: trigger.chat_id,
           rule_id: kw._id,
           account_id: accountId
-        });
+        }).maxTimeMS(3000);
         if (!existingPending) {
           await PendingApproval.create({
             matched_keyword: trigger.matched_keyword || kw.keyword || "",
@@ -8908,6 +9796,7 @@ async function startServer() {
             account_id: accountId
           });
         }
+        markIncomingMessageProcessed(accountId, trigger.chat_id, trigger.message_id);
         trigger.processed = true;
         await trigger.save();
         return { success: true };
@@ -8918,36 +9807,63 @@ async function startServer() {
       // 1. Photo reply
       if (kw.photo) {
         try {
-          await sendTelegramPhotoOptimized(
-            client,
-            accountId,
-            peerId,
-            kw.photo,
-            kw.reply || "",
-            replyTo
-          );
+          await enqueueTelegramTask(accountId, async () => {
+            await sendTelegramPhotoOptimized(
+              client,
+              accountId,
+              peerId,
+              kw.photo,
+              kw.reply || "",
+              targetReplyTo,
+              targetTopMsgId
+            );
+          }, true);
           replySent = true;
         } catch (pErr: any) {
           console.error("Missed photo reply failed:", pErr.message);
-          if (kw.reply) {
-            await client.sendMessage(peerId, { message: kw.reply, replyTo }).catch(() => {});
+          try {
+            await enqueueTelegramTask(accountId, async () => {
+              await sendTelegramPhotoOptimized(
+                client,
+                accountId,
+                peerId,
+                kw.photo,
+                kw.reply || "",
+                fallbackReplyTo,
+                targetTopMsgId
+              );
+            }, true);
             replySent = true;
+          } catch {
+            if (kw.reply) {
+              await enqueueTelegramTask(accountId, async () => {
+                const liveClient = getAccountClient(accountId) || client;
+                await sendTopicSafeMessage(liveClient, peerId, kw.reply, {
+                  replyTo: fallbackReplyTo,
+                  topMsgId: targetTopMsgId,
+                });
+              }, true).catch(() => {});
+              replySent = true;
+            }
           }
         }
       } else if (kw.reply && (!kw.message_links || kw.message_links.length === 0) && !kw.message_link) {
-        // 2. Pure Text reply
+        // 2. Pure Text reply (strictly preserves topic routing)
         try {
-          await client.sendMessage(peerId, {
-            message: kw.reply,
-            replyTo: replyTo,
-          });
+          await enqueueTelegramTask(accountId, async () => {
+            const liveClient = getAccountClient(accountId) || client;
+            await sendTopicSafeMessage(liveClient, peerId, kw.reply, {
+              replyTo: targetReplyTo,
+              topMsgId: targetTopMsgId,
+            });
+          }, true);
           replySent = true;
         } catch (err: any) {
           console.error("Missed text reply failed:", err.message);
         }
       }
 
-      // 3. Forward Message Links
+      // 3. Forward Message Links (batched & topic-routed via unified helper)
       const linksToProcess = [...(kw.message_links || [])];
       if (kw.message_link && !linksToProcess.includes(kw.message_link)) {
         linksToProcess.push(kw.message_link);
@@ -8955,74 +9871,42 @@ async function startServer() {
       const normalizedLinks = linksToProcess.map(l => l.trim()).filter(l => l).sort();
 
       if (normalizedLinks.length > 0) {
-        for (const link of normalizedLinks) {
-          try {
-            const parts = link.split("/").filter(p => p.length > 0);
-            const messageId = parseInt(parts[parts.length - 1], 10);
-            if (!isNaN(messageId)) {
-              let fromPeer: any = (await getSetting("target_group_id", accountId))?.value || trigger.chat_id;
-              if (link.includes("/c/")) {
-                const cIndex = parts.indexOf("c");
-                if (cIndex !== -1 && parts[cIndex + 1]) {
-                  fromPeer = `-100${parts[cIndex + 1]}`;
-                }
-              } else {
-                const tmeIndex = parts.indexOf("t.me");
-                if (tmeIndex !== -1 && parts[tmeIndex + 1]) {
-                  fromPeer = parts[tmeIndex + 1];
-                } else if (parts.length >= 3) {
-                  fromPeer = parts[2];
-                }
-              }
-
-              let inputPeer = await getCachedInputEntity(client, typeof fromPeer === "string" && /^-?\d+$/.test(fromPeer) ? BigInt(fromPeer) : fromPeer, accountId);
-              const toPeerInput = await getCachedInputEntity(client, peerId, accountId);
-
-              await client.invoke(
-                new Api.messages.ForwardMessages({
-                  fromPeer: inputPeer,
-                  id: [messageId],
-                  randomId: [BigInt(Math.floor(Math.random() * 1e15)) as any],
-                  toPeer: toPeerInput,
-                  topMsgId: replyInGeneral ? undefined : topMsgId,
-                }) as any
-              );
-              replySent = true;
-            }
-          } catch (forwardErr: any) {
-            try {
-              const parts = link.split("/").filter(p => p.length > 0);
-              const messageId = parseInt(parts[parts.length - 1], 10);
-              let fromPeer: any = trigger.chat_id;
-              if (link.includes("/c/")) {
-                const cIndex = parts.indexOf("c");
-                if (cIndex !== -1 && parts[cIndex + 1]) fromPeer = `-100${parts[cIndex + 1]}`;
-              }
-              await client.forwardMessages(peerId, {
-                messages: [messageId],
-                fromPeer: typeof fromPeer === "string" && /^-?\d+$/.test(fromPeer) ? BigInt(fromPeer) : fromPeer,
-                topMsgId: replyInGeneral ? undefined : topMsgId,
-              } as any);
-              replySent = true;
-            } catch (e2) {}
-          }
+        const defaultFromPeer = (await getSetting("target_group_id", accountId))?.value || trigger.chat_id;
+        const forwardRes = await forwardLinksBatchToTopic(
+          client,
+          accountId,
+          normalizedLinks,
+          peerId,
+          defaultFromPeer,
+          replyInGeneral ? undefined : topMsgId
+        );
+        if (forwardRes.sentCount > 0) {
+          replySent = true;
         }
 
         if (kw.reply && !kw.photo) {
           try {
-            await client.sendMessage(peerId, { message: kw.reply, replyTo: replyTo });
+            await enqueueTelegramTask(accountId, async () => {
+              const liveClient = getAccountClient(accountId) || client;
+              await sendTopicSafeMessage(liveClient, peerId, kw.reply, {
+                replyTo: targetReplyTo,
+                topMsgId: targetTopMsgId,
+              });
+            }, true);
             replySent = true;
           } catch (e) {}
         }
       }
 
       if (replySent) {
+        markIncomingMessageProcessed(accountId, trigger.chat_id, trigger.message_id);
         trigger.processed = true;
         trigger.auto_replied = true;
         await trigger.save();
 
-        if (topMsgId && kw._id) {
-          await incrementKeywordReplyCount(topMsgId, trigger.chat_id, kw._id, accountId, autoResetEnabled !== false);
+        if (kw._id) {
+          await updateKeywordLastHit(effectiveTopicId, trigger.chat_id, kw._id, accountId);
+          await incrementKeywordReplyCount(effectiveTopicId, trigger.chat_id, kw._id, accountId, autoResetEnabled !== false);
         }
 
         await saveLog(`Catchup reply sent to topic ${topMsgId || 'General'} for keyword "${trigger.matched_keyword}"`, 'info', 'USERBOT', undefined, undefined, accountId);
@@ -9048,13 +9932,24 @@ async function startServer() {
   }
 
   let isBackgroundScanning = false;
+  let isBackgroundScanningSince = 0;
+  const lastDeepLayer2ScanAt = new Map<string, number>();
   async function runBackgroundAutoScanForAllAccounts() {
     triggerGlobalAutoScanFn = runBackgroundAutoScanForAllAccounts;
-    if (isBackgroundScanning) return;
+    if (isBackgroundScanning) {
+      // Lock watchdog: never allow a stalled RPC to freeze background scanning for hours
+      if (Date.now() - isBackgroundScanningSince < 90000) {
+        return;
+      }
+      console.warn("[Auto-Scan Watchdog] Previous background scan exceeded 90s lock threshold; resetting lock.");
+    }
     isBackgroundScanning = true;
+    isBackgroundScanningSince = Date.now();
     try {
       await pruneOldMissedTriggers();
-      const cutoff48hSeconds = Math.floor((Date.now() - 48 * 3600 * 1000) / 1000);
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const cutoff48hSeconds = nowSeconds - 48 * 3600;
+      const recentWindowSeconds = nowSeconds - 45 * 60; // Always inspect last 45m unconditionally across ALL topics
 
       const sessionDocs = await Setting.find({ key: "session_string" });
       const accountIdsToScan = new Set<string>();
@@ -9067,21 +9962,24 @@ async function startServer() {
 
       for (const accountId of accountIdsToScan) {
         try {
-          const client = (await getOrConnectAccountClient(accountId)) || (accountId === 'default' ? userClient : null);
+          const client = getAccountClient(accountId) || (await getOrConnectAccountClient(accountId));
           if (!client || !client.connected) continue;
 
-          const isSystemPaused = (await getSetting("system_paused", accountId))?.value === "true";
+          const isSystemPaused = (getCachedSetting("system_paused", accountId) || (await getSetting("system_paused", accountId))?.value) === "true";
           if (isSystemPaused) continue;
 
-          const groupIdsSetting = getCachedSetting("telegram_group_ids", accountId) || getCachedSetting("telegram_group_ids", "default") || process.env.TELEGRAM_GROUP_ID || "";
-          const allowedGroupIds = groupIdsSetting.split(",").map(id => id.trim()).filter(Boolean);
+          const registeredGroups = parseRegisteredGroups(undefined, accountId);
+          const allowedGroupIds = registeredGroups.map(g => g.id).filter(Boolean);
           if (allowedGroupIds.length === 0) continue;
 
           const accountKeywords = await Keyword.find({ ...getAccountFilter(accountId), enabled: true }).lean();
           if (accountKeywords.length === 0) continue;
 
-          const replyInGeneral = (await getSetting("reply_in_general", accountId))?.value === "true";
-          const autoResetEnabled = (await getSetting("auto_reset_enabled", accountId))?.value !== "false";
+          const replyInGeneral = (getCachedSetting("reply_in_general", accountId) || (await getSetting("reply_in_general", accountId))?.value) === "true";
+          const autoResetSetting = getCachedSetting("auto_reset_keywords", accountId) ?? (await getSetting("auto_reset_keywords", accountId))?.value;
+          const autoResetEnabled = autoResetSetting !== "false";
+          const keywordDelaySec = parseInt(getCachedSetting("keyword_delay_seconds", accountId) || "0", 10) || 0;
+          const minMessageAgeSec = Math.max(10, keywordDelaySec + 6);
 
           const histories = await ReplyHistory.find(getAccountFilter(accountId)).lean();
           const replyCountsMap: Record<string, number> = {};
@@ -9099,114 +9997,227 @@ async function startServer() {
             if (isTopicBlocked(Number(normalizedGroupId), accountId)) continue;
 
             try {
-              const inputPeer = await getCachedInputEntity(client, currentGroupId, accountId);
-              const result = await client.invoke(
-                new Api.channels.GetForumTopics({
-                  channel: inputPeer,
-                  q: "",
-                  offsetDate: 0,
-                  offsetId: 0,
-                  offsetTopic: 0,
-                  limit: 50,
-                })
+              const inputPeer = await withRpcTimeout(getCachedInputEntity(client, currentGroupId, accountId), 6000, null);
+              if (!inputPeer) continue;
+
+              // Track candidates across Layer 1 (lightweight single-RPC every 30s) and Layer 2 (deep 50-topic scan every 4m)
+              const candidateMap = new Map<number, { msg: any; topicId: number; topicName: string }>();
+              const botReplyMessageIds = new Set<number>();
+              const botOutgoingByTopic = new Map<number, Array<{ date: number; text: string }>>();
+              const topicNameLookup = new Map<number, string>();
+
+              const extractTopicIdFromMsg = (m: any): number => extractForumTopicId(m, false);
+
+              const recordOutgoingBotMessages = (msgs: any[], explicitTopicId?: number) => {
+                for (const m of msgs) {
+                  if (!m || !m.out) continue;
+                  if (m.replyTo?.replyToMsgId) {
+                    botReplyMessageIds.add(Number(m.replyTo.replyToMsgId));
+                  }
+                  const tId = explicitTopicId ?? extractTopicIdFromMsg(m);
+                  if (!botOutgoingByTopic.has(tId)) botOutgoingByTopic.set(tId, []);
+                  botOutgoingByTopic.get(tId)!.push({
+                    date: Number(m.date || 0),
+                    text: String(m.message || "").trim()
+                  });
+                }
+              };
+
+              // LAYER 1: Single-RPC Group-Wide Scan (covers recent messages across ALL topics with 1 RPC)
+              const recentGroupMessages = await withRpcTimeout(
+                client.getMessages(currentGroupId, { limit: 60 }),
+                8000,
+                [] as any[]
               );
+              if (recentGroupMessages && recentGroupMessages.length > 0) {
+                recordOutgoingBotMessages(recentGroupMessages);
+                for (const m of recentGroupMessages) {
+                  if (!m || m.out || m.post || m.editDate || m.action || !m.message) continue;
+                  const msgDate = Number(m.date || 0);
+                  if (msgDate < recentWindowSeconds) continue;
+                  if ((nowSeconds - msgDate) < minMessageAgeSec) continue; // Let real-time NewMessage finish first
+                  if (botReplyMessageIds.has(m.id)) continue;
+                  if (isIncomingMessageProcessed(accountId, currentGroupId, m.id)) continue;
+                  const tId = extractTopicIdFromMsg(m);
+                  if (tId && isTopicBlocked(tId, accountId)) continue;
+                  const tName = getTopicNameFromCache(tId, accountId) || (tId === 1 ? "General" : `Topic #${tId}`);
+                  candidateMap.set(m.id, { msg: m, topicId: tId, topicName: tName });
+                }
+              }
 
-              const topics = ((result as any).topics || []).filter((t: any) => !isTopicBlocked(t.id, accountId));
+              // LAYER 2: Deep Top 50 Forum Topics Scan throttled to once per 4 minutes per group to prevent MTProto socket flooding
+              const layer2Key = `${accountId}:${normalizedGroupId}`;
+              const lastLayer2 = lastDeepLayer2ScanAt.get(layer2Key) || 0;
+              const shouldRunDeepLayer2 = (Date.now() - lastLayer2) >= 240000;
 
-              for (const topic of topics) {
-                const topicId = topic.id;
-                const topicName = topic.title || `Topic #${topicId}`;
-
-                const messages = await client.getMessages(currentGroupId, {
-                  replyTo: topicId,
-                  limit: 25,
-                }).catch(() => []);
-
-                if (!messages || messages.length === 0) continue;
-
-                const botReplyMessageIds = new Set(
-                  messages.filter(m => m.out && m.replyTo?.replyToMsgId).map(m => m.replyTo!.replyToMsgId)
+              if (shouldRunDeepLayer2) {
+                lastDeepLayer2ScanAt.set(layer2Key, Date.now());
+                const result = await withRpcTimeout(
+                  client.invoke(
+                    new Api.channels.GetForumTopics({
+                      channel: inputPeer,
+                      q: "",
+                      offsetDate: 0,
+                      offsetId: 0,
+                      offsetTopic: 0,
+                      limit: 50,
+                    })
+                  ),
+                  8000,
+                  null as any
                 );
-                const latestBotReplyDate = Math.max(0, ...messages.filter(m => m.out).map(m => m.date));
 
-                const candidates = messages.filter(m => {
-                  if (m.out || !m.message) return false;
-                  if (m.date < cutoff48hSeconds) return false; // Past 48 hours constraint
-                  if (botReplyMessageIds.has(m.id)) return false;
-                  if (latestBotReplyDate > m.date) return false;
-                  return true;
-                });
-
-                if (candidates.length === 0) continue;
-
-                const candidateIds = candidates.map(c => c.id);
-                const existing = await MissedTrigger.find({
-                  chat_id: currentGroupId,
-                  message_id: { $in: candidateIds },
-                  ...getAccountFilter(accountId)
-                }).lean();
-                const existingSet = new Set(existing.map(e => `${e.message_id}_${e.rule_id}`));
-
-                const pythonMessages = candidates.map(c => ({
-                  id: c.id,
-                  text: c.message,
-                  chat_id: currentGroupId,
-                  topic_id: topicId,
-                  topic_name: topicName,
-                  date: c.date ? new Date(c.date * 1000).toISOString() : new Date().toISOString()
-                }));
-
-                let finalMatches = await runPythonMatcher({
-                  account_id: accountId,
-                  rules: accountKeywords,
-                  messages: pythonMessages,
-                  reply_counts: replyCountsMap,
-                  cooldown_timestamps: cooldownMap
-                });
-
-                if (!finalMatches || finalMatches.length === 0) {
-                  finalMatches = localFastMatcher(candidates, accountKeywords, currentGroupId, topicId, topicName, replyCountsMap, cooldownMap);
+                const topics = ((result as any)?.topics || []).filter((t: any) => !isTopicBlocked(t.id, accountId));
+                for (const t of topics) {
+                  if (t?.id && t?.title) {
+                    topicNameLookup.set(t.id, t.title);
+                    setTopicNameInCache(t.id, t.title, accountId);
+                  }
                 }
 
-                for (const match of finalMatches) {
-                  const mapKey = `${match.message_id}_${match.rule_id}`;
-                  if (existingSet.has(mapKey)) continue;
-                  existingSet.add(mapKey);
+                const TOPIC_CHUNK_SIZE = 4;
+                for (let i = 0; i < topics.length; i += TOPIC_CHUNK_SIZE) {
+                  const chunk = topics.slice(i, i + TOPIC_CHUNK_SIZE);
+                  await Promise.allSettled(chunk.map(async (topic: any) => {
+                    const topicId = topic.id;
+                    const topicName = topic.title || topicNameLookup.get(topicId) || `Topic #${topicId}`;
+                    const messages = await withRpcTimeout(
+                      client.getMessages(currentGroupId, {
+                        replyTo: topicId,
+                        limit: 20,
+                      }),
+                      7000,
+                      [] as any[]
+                    );
+                    if (!messages || messages.length === 0) return;
 
-                  const newTrigger = await MissedTrigger.create({
-                    message_id: match.message_id,
-                    chat_id: currentGroupId,
-                    topic_id: topicId,
-                    topic_name: topicName,
-                    text: match.text,
-                    matched_keyword: match.matched_keyword,
-                    rule_id: match.rule_id,
-                    timestamp: match.date ? new Date(match.date) : new Date(),
-                    processed: false,
-                    auto_replied: false,
-                    account_id: accountId || 'default'
-                  });
+                    recordOutgoingBotMessages(messages, topicId);
+                    const latestBotReplyDate = Math.max(0, ...messages.filter((m: any) => m.out).map((m: any) => Number(m.date || 0)));
 
-                  // Automatically reply to missed trigger in time-to-time background scan
-                  const kwObj = accountKeywords.find(k => k._id.toString() === match.rule_id);
-                  if (kwObj) {
-                    const replyRes = await executeMissedReply(
+                    for (const m of messages) {
+                      if (!m || m.out || m.post || m.editDate || m.action || !m.message) continue;
+                      const msgDate = Number(m.date || 0);
+                      if (msgDate < cutoff48hSeconds) continue;
+                      if ((nowSeconds - msgDate) < minMessageAgeSec) continue;
+                      if (botReplyMessageIds.has(m.id)) continue;
+                      if (isIncomingMessageProcessed(accountId, currentGroupId, m.id)) continue;
+                      if (msgDate < recentWindowSeconds && latestBotReplyDate > msgDate) continue;
+
+                      candidateMap.set(m.id, { msg: m, topicId, topicName });
+                    }
+                  }));
+                  if (i + TOPIC_CHUNK_SIZE < topics.length) {
+                    await new Promise(r => setTimeout(r, 80));
+                  }
+                }
+              }
+
+              // Update any Layer 1 candidate topic names if resolved in Layer 2
+              for (const entry of candidateMap.values()) {
+                if (topicNameLookup.has(entry.topicId)) {
+                  entry.topicName = topicNameLookup.get(entry.topicId)!;
+                }
+              }
+
+              const allCandidates = Array.from(candidateMap.values());
+              if (allCandidates.length === 0) continue;
+
+              const candidateIds = allCandidates.map(c => c.msg.id);
+              const existing = await MissedTrigger.find({
+                chat_id: currentGroupId,
+                message_id: { $in: candidateIds },
+                ...getAccountFilter(accountId)
+              }).lean();
+              const existingSet = new Set(existing.map(e => `${e.message_id}_${e.rule_id}`));
+
+              // Run ONE batched Python matcher call per group instead of 50 separate spawns
+              const pythonMessages = allCandidates.map(c => ({
+                id: c.msg.id,
+                text: c.msg.message,
+                chat_id: currentGroupId,
+                topic_id: c.topicId,
+                topic_name: c.topicName,
+                date: c.msg.date ? new Date(c.msg.date * 1000).toISOString() : new Date().toISOString()
+              }));
+
+              let finalMatches = await runPythonMatcher({
+                account_id: accountId,
+                rules: accountKeywords,
+                messages: pythonMessages,
+                reply_counts: replyCountsMap,
+                cooldown_timestamps: cooldownMap
+              });
+
+              if (!finalMatches || finalMatches.length === 0) {
+                finalMatches = [];
+                const byTopic = new Map<number, { topicName: string; msgs: any[] }>();
+                for (const c of allCandidates) {
+                  if (!byTopic.has(c.topicId)) byTopic.set(c.topicId, { topicName: c.topicName, msgs: [] });
+                  byTopic.get(c.topicId)!.msgs.push(c.msg);
+                }
+                for (const [tId, group] of byTopic.entries()) {
+                  finalMatches.push(...localFastMatcher(group.msgs, accountKeywords, currentGroupId, tId, group.topicName, replyCountsMap, cooldownMap));
+                }
+              }
+
+              for (const match of finalMatches) {
+                const mapKey = `${match.message_id}_${match.rule_id}`;
+                if (existingSet.has(mapKey)) continue;
+                existingSet.add(mapKey);
+
+                const kwObj = accountKeywords.find(k => k._id.toString() === match.rule_id);
+                const candidateMeta = candidateMap.get(match.message_id);
+                const msgDateSec = candidateMeta ? Number(candidateMeta.msg.date || 0) : 0;
+
+                // Extra duplicate-safety: if bot already sent matching text in this topic right after this message, mark processed and skip
+                const topicOutgoing = botOutgoingByTopic.get(match.topic_id) || [];
+                const expectedReply = String(kwObj?.reply || "").trim();
+                const alreadyAnsweredInTopic = msgDateSec > 0 && topicOutgoing.some(out =>
+                  out.date >= msgDateSec &&
+                  out.date <= msgDateSec + 180 &&
+                  (expectedReply ? out.text === expectedReply : true)
+                );
+                if (alreadyAnsweredInTopic) {
+                  markIncomingMessageProcessed(accountId, currentGroupId, match.message_id);
+                  continue;
+                }
+
+                const newTrigger = await MissedTrigger.create({
+                  message_id: match.message_id,
+                  chat_id: currentGroupId,
+                  topic_id: match.topic_id,
+                  topic_name: match.topic_name,
+                  text: match.text,
+                  matched_keyword: match.matched_keyword,
+                  rule_id: match.rule_id,
+                  timestamp: match.date ? new Date(match.date) : new Date(),
+                  processed: false,
+                  auto_replied: false,
+                  account_id: accountId || 'default'
+                });
+
+                // Automatically reply to missed trigger in time-to-time background scan
+                if (kwObj) {
+                  const replyRes = await withRpcTimeout(
+                    executeMissedReply(
                       newTrigger,
                       kwObj,
                       client,
                       accountId,
                       replyInGeneral,
                       autoResetEnabled
-                    );
-                    if (replyRes.success) {
-                      sendSseEvent('missed_trigger_auto_replied', {
-                        accountId,
-                        triggerId: newTrigger._id,
-                        keyword: match.matched_keyword,
-                        topicName,
-                        topicId
-                      });
-                    }
+                    ),
+                    15000,
+                    { success: false, error: "Catchup reply timeout" }
+                  );
+                  if (replyRes.success) {
+                    sendSseEvent('missed_trigger_auto_replied', {
+                      accountId,
+                      triggerId: newTrigger._id,
+                      keyword: match.matched_keyword,
+                      topicName: match.topic_name,
+                      topicId: match.topic_id
+                    });
                   }
                 }
               }
@@ -9223,8 +10234,8 @@ async function startServer() {
 
   // Periodic Background Interval Jobs:
   setInterval(pruneOldMissedTriggers, 10 * 60 * 1000); // Clean items older than 48 hours
-  setInterval(runBackgroundAutoScanForAllAccounts, 30 * 1000); // Super-fast auto scan every 30 seconds
-  setTimeout(runBackgroundAutoScanForAllAccounts, 10000); // First auto scan after 10 seconds startup
+  setInterval(runBackgroundAutoScanForAllAccounts, 30 * 1000); // Lightweight group-wide scan every 30s + deep 50-topic scan every 4m
+  setTimeout(runBackgroundAutoScanForAllAccounts, 8000); // First auto scan after 8 seconds startup
 
   // Persistent Scanned Items Endpoint (strictly last 48 hours)
   app.get("/api/scanned-items", async (req, res) => {
@@ -10125,6 +11136,34 @@ For each suggested rule, provide:
       console.error("Error in approval expiration sweep:", err.message);
     }
   }, 5 * 60 * 1000);
+
+  // Feature #5: Daily Summary Report IST Scheduler (checks every 60s)
+  setInterval(async () => {
+    try {
+      if (mongoose.connection.readyState !== 1) return;
+      const enabledDocs = await Setting.find({ key: "daily_report_enabled", value: "true" }).lean();
+      if (!enabledDocs || enabledDocs.length === 0) return;
+
+      const todayIST = getISTDateKey();
+      const currentTimeIST = getISTTimeString();
+
+      for (const doc of enabledDocs) {
+        const acc = doc.account_id || "default";
+        const configuredTime = getCachedSetting("daily_report_time", acc) || "22:00";
+        const lastSentDate = getCachedSetting("daily_report_last_sent_date", acc) || "";
+
+        if (lastSentDate === todayIST) continue;
+        if (currentTimeIST >= configuredTime) {
+          console.log(`[DailyReport] Triggering scheduled daily summary for account "${acc}" at ${currentTimeIST} IST (configured: ${configuredTime})`);
+          await sendDailySummaryReport(acc, false).catch((e: any) => {
+            console.warn(`[DailyReport] Scheduled send error for ${acc}:`, e?.message || e);
+          });
+        }
+      }
+    } catch (err: any) {
+      console.error("Error in Daily Summary Report scheduler:", err?.message || err);
+    }
+  }, 60 * 1000);
 
   // Graceful shutdown
   const shutdown = async () => {

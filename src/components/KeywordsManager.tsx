@@ -190,6 +190,17 @@ const RuleCard = memo(function RuleCard({
                 🛑 {kw.blocked_users.length}{Array.isArray(kw.blocked_user_keywords) && kw.blocked_user_keywords.length > 0 ? ` (${kw.blocked_user_keywords.length}w)` : ''}
               </span>
             )}
+
+            {Array.isArray(kw.negative_keywords) && kw.negative_keywords.length > 0 && (
+              <span
+                className={`inline-flex items-center gap-0.5 text-[8.5px] font-bold px-1.5 py-0.2 rounded border ${
+                  darkMode ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+                title={`Excluded words (won't trigger if present): ${kw.negative_keywords.join(', ')}`}
+              >
+                🚫 {kw.negative_keywords.length}
+              </span>
+            )}
           </div>
 
           {/* Right: Target Groups Summary */}

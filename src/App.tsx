@@ -133,6 +133,12 @@ interface Stats {
   aiPersona: string;
   geminiApiKeys: string; // JSON string
   replyInGeneral: boolean;
+  floodGuardEnabled?: boolean;
+  floodMaxMessages?: number;
+  floodWindowSeconds?: number;
+  floodCooldownSeconds?: number;
+  dailyReportEnabled?: boolean;
+  dailyReportTime?: string;
   telegram_bot_token?: string;
   sessionStartTime: number | null;
   lastLoginTime: string;
@@ -169,6 +175,7 @@ interface Keyword {
   approval_mode?: boolean;
   blocked_users?: string[];
   blocked_user_keywords?: string[];
+  negative_keywords?: string[];
   target_groups?: string[];
 }
 
@@ -324,6 +331,7 @@ export function useCachedState<T>(key: string, defaultValue: T): [T, React.Dispa
   });
 
   const lastKeyRef = useRef(scopedKey);
+  const syncedKeyRef = useRef(scopedKey);
 
   useEffect(() => {
     if (lastKeyRef.current !== scopedKey) {
@@ -338,10 +346,15 @@ export function useCachedState<T>(key: string, defaultValue: T): [T, React.Dispa
       } catch (e) {
         setState(defaultValue);
       }
+      // Mark key as synced only after loading the new profile's value
+      syncedKeyRef.current = scopedKey;
     }
   }, [scopedKey, defaultValue]);
 
   useEffect(() => {
+    if (syncedKeyRef.current !== scopedKey) {
+      return;
+    }
     if (state !== undefined && state !== null) {
       try {
         localStorage.setItem(scopedKey, JSON.stringify(state));
@@ -451,6 +464,10 @@ export default function App() {
     }
     return 'default';
   });
+  const currentProfileIdRef = useRef(currentProfileId);
+  useEffect(() => {
+    currentProfileIdRef.current = currentProfileId;
+  }, [currentProfileId]);
 
   const lastStatusUpdateTimeRef = useRef<number>(Date.now());
 
@@ -489,6 +506,12 @@ export default function App() {
   const [aiPersona, setAiPersona] = useCachedState("botflow_aiPersona", "");
   const [geminiApiKeys, setGeminiApiKeys] = useCachedState<string[]>("botflow_geminiApiKeys", []);
   const [replyInGeneral, setReplyInGeneral] = useCachedState("botflow_replyInGeneral", false);
+  const [floodGuardEnabled, setFloodGuardEnabled] = useCachedState("botflow_floodGuardEnabled", false);
+  const [floodMaxMessages, setFloodMaxMessages] = useCachedState("botflow_floodMaxMessages", 3);
+  const [floodWindowSeconds, setFloodWindowSeconds] = useCachedState("botflow_floodWindowSeconds", 30);
+  const [floodCooldownSeconds, setFloodCooldownSeconds] = useCachedState("botflow_floodCooldownSeconds", 120);
+  const [dailyReportEnabled, setDailyReportEnabled] = useCachedState("botflow_dailyReportEnabled", false);
+  const [dailyReportTime, setDailyReportTime] = useCachedState("botflow_dailyReportTime", "22:00");
   
   const [analyticsData, setAnalyticsData] = useCachedState<{keywordData: any[], topicData: any[]}>("botflow_analytics", { keywordData: [], topicData: [] });
   const [newBlockedTopicLink, setNewBlockedTopicLink] = useState("");
@@ -1648,15 +1671,43 @@ export default function App() {
     };
   }, [notificationSoundEnabled, notificationSoundType, fetchBlockedTopics, currentProfileId]);
 
-  // Auth State
-  const [phone, setPhone] = useState("");
+  // Auth State (restore pending OTP step across mobile app switches)
+  const [phone, setPhone] = useState(() => {
+    try {
+      const acc = localStorage.getItem('currentProfileId') || localStorage.getItem('activeAccountId') || 'default';
+      return sessionStorage.getItem(`pending_auth_phone_${acc}`) || "";
+    } catch (e) {
+      return "";
+    }
+  });
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
-  const [authStep, setAuthStep] = useState<'credentials' | 'phone' | 'code'>('credentials');
+  const [authStep, setAuthStep] = useState<'credentials' | 'phone' | 'code'>(() => {
+    try {
+      const acc = localStorage.getItem('currentProfileId') || localStorage.getItem('activeAccountId') || 'default';
+      const raw = sessionStorage.getItem(`pending_auth_step_${acc}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.step === 'code' && parsed?.ts && (Date.now() - parsed.ts < 15 * 60 * 1000)) {
+          return 'code';
+        }
+      }
+    } catch (e) {}
+    return 'credentials';
+  });
   const authStepRef = useRef(authStep);
   useEffect(() => {
     authStepRef.current = authStep;
-  }, [authStep]);
+    try {
+      const acc = currentProfileIdRef.current || 'default';
+      if (authStep === 'code') {
+        sessionStorage.setItem(`pending_auth_step_${acc}`, JSON.stringify({ step: 'code', ts: Date.now() }));
+        if (phone) sessionStorage.setItem(`pending_auth_phone_${acc}`, phone);
+      } else {
+        sessionStorage.removeItem(`pending_auth_step_${acc}`);
+      }
+    } catch (e) {}
+  }, [authStep, phone]);
   const [authLoading, setAuthLoading] = useState(false);
   const [isResendingCode, setIsResendingCode] = useState(false);
   const hasLoadedInitialSettingsRef = useRef(false);
@@ -1671,6 +1722,11 @@ export default function App() {
         const { stats: sData, keywords: kwData, blockedTopics: btData, missedCount: mcData, logs: lData, lastImportInfo: liData } = res.data;
         if (sData) {
           setStats(sData);
+          if (sData.isUserBotConnected) {
+            try {
+              sessionStorage.removeItem(`pending_auth_step_${currentProfileIdRef.current || 'default'}`);
+            } catch (e) {}
+          }
           if (!hasLoadedInitialSettingsRef.current || forceSyncForm) {
             hasLoadedInitialSettingsRef.current = true;
             setTargetGroupId(sData.targetGroupId || "");
@@ -1697,6 +1753,12 @@ export default function App() {
             setAiModeEnabled(!!sData.aiModeEnabled);
             setAiPersona(sData.aiPersona || "");
             setReplyInGeneral(!!sData.replyInGeneral);
+            setFloodGuardEnabled(!!sData.floodGuardEnabled);
+            setFloodMaxMessages(sData.floodMaxMessages || 3);
+            setFloodWindowSeconds(sData.floodWindowSeconds || 30);
+            setFloodCooldownSeconds(sData.floodCooldownSeconds || 120);
+            setDailyReportEnabled(!!sData.dailyReportEnabled);
+            setDailyReportTime(sData.dailyReportTime || "22:00");
             setTelegramBotToken(sData.telegram_bot_token || "");
             try {
               const parsedKeys = JSON.parse(sData.geminiApiKeys || "[]");
@@ -1717,17 +1779,19 @@ export default function App() {
             }
             setNotificationSoundEnabled(!!sData.notificationSoundEnabled);
             setNotificationSoundType(sData.notificationSoundType || "default");
-            setPhone(sData.defaultPhone || "");
+            setPhone(sData.pendingPhone || sData.defaultPhone || "");
             
-            if (authStepRef.current !== 'code') {
+            if (!sData.isUserBotConnected && sData.hasPendingAuth) {
+              setAuthStep('code');
+            } else if (authStepRef.current !== 'code') {
               if (sData.apiId && sData.apiHash && sData.apiId !== "0" && sData.apiHash !== "") {
                 setAuthStep('phone');
               } else {
                 setAuthStep('credentials');
               }
             }
-          } else if (sData.defaultPhone && !phone) {
-            setPhone(sData.defaultPhone || "");
+          } else if ((sData.pendingPhone || sData.defaultPhone) && !phone) {
+            setPhone(sData.pendingPhone || sData.defaultPhone || "");
           }
         }
         if (Array.isArray(kwData)) setKeywords(kwData);
@@ -1760,10 +1824,15 @@ export default function App() {
 
   const fetchStats = async (forceSyncForm = false) => {
     try {
-      const res = await apiJson("/api/stats");
+      const res = await apiJson("/api/stats", { bypassCache: forceSyncForm });
       if (res.ok && res.data) {
         const data = res.data;
         setStats(data);
+        if (data.isUserBotConnected) {
+          try {
+            sessionStorage.removeItem(`pending_auth_step_${currentProfileIdRef.current || 'default'}`);
+          } catch (e) {}
+        }
         
         if (!hasLoadedInitialSettingsRef.current || forceSyncForm) {
           hasLoadedInitialSettingsRef.current = true;
@@ -1791,6 +1860,12 @@ export default function App() {
           setAiModeEnabled(!!data.aiModeEnabled);
           setAiPersona(data.aiPersona || "");
           setReplyInGeneral(!!data.replyInGeneral);
+          setFloodGuardEnabled(!!data.floodGuardEnabled);
+          setFloodMaxMessages(data.floodMaxMessages || 3);
+          setFloodWindowSeconds(data.floodWindowSeconds || 30);
+          setFloodCooldownSeconds(data.floodCooldownSeconds || 120);
+          setDailyReportEnabled(!!data.dailyReportEnabled);
+          setDailyReportTime(data.dailyReportTime || "22:00");
           setTelegramBotToken(data.telegram_bot_token || "");
           try {
             const parsedKeys = JSON.parse(data.geminiApiKeys || "[]");
@@ -1811,9 +1886,11 @@ export default function App() {
           }
           setNotificationSoundEnabled(!!data.notificationSoundEnabled);
           setNotificationSoundType(data.notificationSoundType || "default");
-          setPhone(data.defaultPhone || "");
+          setPhone(data.pendingPhone || data.defaultPhone || "");
           
-          if (authStepRef.current !== 'code') {
+          if (!data.isUserBotConnected && data.hasPendingAuth) {
+            setAuthStep('code');
+          } else if (authStepRef.current !== 'code') {
             if (data.apiId && data.apiHash && data.apiId !== "0" && data.apiHash !== "") {
               setAuthStep('phone');
             } else {
@@ -2344,8 +2421,13 @@ export default function App() {
 
     const handleAccountChangeEvent = (e: any) => {
       const newAccId = e.detail?.accountId || e.detail?.id || e.detail?.profile?.id || localStorage.getItem('currentProfileId') || 'default';
-      console.log("Smooth Account Change Event received for account:", newAccId);
+      const isSameAccount = newAccId === currentProfileIdRef.current;
+      console.log("Smooth Account Change Event received for account:", newAccId, "same:", isSameAccount);
+      if (isSameAccount && e.detail?.isInitialSync) {
+        return;
+      }
       setCurrentProfileId(newAccId);
+      currentProfileIdRef.current = newAccId;
       invalidateApiCache();
       
       // Load saved scanned items for this profile from localStorage
@@ -2364,11 +2446,25 @@ export default function App() {
         }
       }
       
-      // Reset local state fields before fetching the new account profile
-      setPhone("");
-      setCode("");
-      setPassword("");
-      setAuthStep("credentials");
+      // Only reset auth inputs when switching to a genuinely different account profile
+      if (!isSameAccount) {
+        setPhone("");
+        setCode("");
+        setPassword("");
+        try {
+          const savedStep = sessionStorage.getItem(`pending_auth_step_${newAccId}`);
+          const parsedStep = savedStep ? JSON.parse(savedStep) : null;
+          if (parsedStep?.step === 'code' && parsedStep?.ts && (Date.now() - parsedStep.ts < 15 * 60 * 1000)) {
+            setAuthStep('code');
+            const savedPhone = sessionStorage.getItem(`pending_auth_phone_${newAccId}`);
+            if (savedPhone) setPhone(savedPhone);
+          } else {
+            setAuthStep("credentials");
+          }
+        } catch (err) {
+          setAuthStep("credentials");
+        }
+      }
       
       fetchAppState(true);
       fetchKeywords(true);
@@ -2713,7 +2809,13 @@ export default function App() {
           aiModeEnabled,
           aiPersona,
           geminiApiKeys: JSON.stringify(geminiApiKeys),
-          telegramBotToken
+          telegramBotToken,
+          floodGuardEnabled,
+          floodMaxMessages,
+          floodWindowSeconds,
+          floodCooldownSeconds,
+          dailyReportEnabled,
+          dailyReportTime
         }),
       });
       
@@ -2769,6 +2871,7 @@ export default function App() {
         approval_mode: !!data.approval_mode,
         blocked_users: Array.isArray(data.blocked_users) ? data.blocked_users : [],
         blocked_user_keywords: Array.isArray(data.blocked_user_keywords) ? data.blocked_user_keywords : [],
+        negative_keywords: Array.isArray(data.negative_keywords) ? data.negative_keywords : [],
         notify_on_hit: !!data.notify_on_hit,
         target_groups: data.target_groups || []
       };
@@ -2856,6 +2959,7 @@ export default function App() {
         approval_mode: !!kw.approval_mode,
         blocked_users: Array.isArray(kw.blocked_users) ? kw.blocked_users : [],
         blocked_user_keywords: Array.isArray(kw.blocked_user_keywords) ? kw.blocked_user_keywords : [],
+        negative_keywords: Array.isArray(kw.negative_keywords) ? kw.negative_keywords : [],
         notify_on_hit: !!kw.notify_on_hit,
         target_groups: kw.target_groups || []
       };
@@ -2994,6 +3098,33 @@ export default function App() {
     }
   };
 
+  const handleSaveApiCredentials = async (): Promise<boolean> => {
+    const cleanId = apiIdInput.trim();
+    const cleanHash = apiHashInput.trim();
+    if (!cleanId || !cleanHash) {
+      showNotification('error', 'Please enter both Telegram API ID and API Hash.');
+      return false;
+    }
+    try {
+      const res = await apiJson("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiId: cleanId, apiHash: cleanHash }),
+      });
+      if (res.ok) {
+        invalidateApiCache('/api/stats');
+        invalidateApiCache('/api/app-state');
+        showNotification('success', 'API credentials saved!');
+        return true;
+      }
+      showNotification('error', res.error || (res.data as any)?.error || 'Failed to save API credentials');
+      return false;
+    } catch (err) {
+      showNotification('error', 'Failed to save API credentials');
+      return false;
+    }
+  };
+
   const handleSendCode = async () => {
     setAuthLoading(true);
     try {
@@ -3008,6 +3139,11 @@ export default function App() {
       });
       
       if (res.ok) {
+        try {
+          const acc = currentProfileIdRef.current || 'default';
+          sessionStorage.setItem(`pending_auth_step_${acc}`, JSON.stringify({ step: 'code', ts: Date.now() }));
+          sessionStorage.setItem(`pending_auth_phone_${acc}`, phone);
+        } catch (e) {}
         setAuthStep('code');
         showNotification('success', 'Code sent! Please check Telegram on your phone or desktop.');
       } else {
@@ -3056,15 +3192,35 @@ export default function App() {
         body: JSON.stringify({ code, password }),
       });
       
-      if (res.ok) {
+      if (res.ok && res.data?.success) {
+        const acc = currentProfileIdRef.current || 'default';
+        try {
+          sessionStorage.removeItem(`pending_auth_step_${acc}`);
+          sessionStorage.removeItem(`pending_auth_phone_${acc}`);
+        } catch (e) {}
         invalidateApiCache();
-        showNotification('success', 'Connected!');
-        await fetchStats(true);
-        setAuthStep('credentials');
+        // Immediately reflect active Telegram connection in UI from signin response
+        setStats((prev) => ({
+          ...(prev || ({} as Stats)),
+          isUserBotConnected: true,
+          loginUser: res.data.loginUser || prev?.loginUser || null,
+          sessionStartTime: res.data.sessionStartTime || Date.now(),
+          lastLoginTime: res.data.lastLoginTime || new Date().toISOString(),
+          defaultPhone: res.data.phone || phone || prev?.defaultPhone || ''
+        }));
         setCode("");
         setPassword("");
+        setAuthStep('phone');
+        showNotification('success', 'Connected!');
+        window.dispatchEvent(new CustomEvent('accounts_updated'));
+        await fetchAppState(true);
       } else {
-        showNotification('error', res.error || (res.data as any)?.error || `Sign in failed: ${res.status}`);
+        const errMsg = res.error || (res.data as any)?.error || `Sign in failed: ${res.status}`;
+        if (res.status === 401 || errMsg.includes('2FA')) {
+          showNotification('error', '2FA Password required! Please enter your Telegram Cloud Password below and tap Verify again.');
+        } else {
+          showNotification('error', errMsg);
+        }
       }
     } catch (err) {
       console.error(err);
@@ -3290,6 +3446,8 @@ export default function App() {
       if (res.ok) {
         invalidateApiCache();
         try {
+          sessionStorage.removeItem(`pending_auth_step_${currentProfileId}`);
+          sessionStorage.removeItem(`pending_auth_phone_${currentProfileId}`);
           localStorage.removeItem(`${currentProfileId}_botflow_stats`);
           localStorage.removeItem('default_botflow_stats');
           localStorage.removeItem('botflow_stats');
@@ -3299,6 +3457,7 @@ export default function App() {
         setPassword("");
         setAuthStep(apiIdInput && apiHashInput ? 'phone' : 'credentials');
         showNotification('success', 'Logged out');
+        window.dispatchEvent(new CustomEvent('accounts_updated'));
         await fetchAppState(true);
       } else {
         const errData = await res.json().catch(() => null);
@@ -4040,6 +4199,18 @@ export default function App() {
               handleUpdateSettings={handleUpdateSettings}
               handleForceUpdateAndPurge={handleForceUpdateAndPurge}
               saving={saving}
+              floodGuardEnabled={floodGuardEnabled}
+              setFloodGuardEnabled={setFloodGuardEnabled}
+              floodMaxMessages={floodMaxMessages}
+              setFloodMaxMessages={setFloodMaxMessages}
+              floodWindowSeconds={floodWindowSeconds}
+              setFloodWindowSeconds={setFloodWindowSeconds}
+              floodCooldownSeconds={floodCooldownSeconds}
+              setFloodCooldownSeconds={setFloodCooldownSeconds}
+              dailyReportEnabled={dailyReportEnabled}
+              setDailyReportEnabled={setDailyReportEnabled}
+              dailyReportTime={dailyReportTime}
+              setDailyReportTime={setDailyReportTime}
               direction={direction}
               slideVariants={slideVariants}
               logs={logs}
@@ -4492,7 +4663,7 @@ export default function App() {
               darkMode={darkMode}
               stats={stats}
               timer={timer}
-              fetchStats={fetchStats}
+              fetchStats={() => fetchStats(true)}
               setShowLogoutConfirm={setShowLogoutConfirm}
               deferredPrompt={deferredPrompt}
               handleInstallApp={handleInstallApp}
@@ -4516,7 +4687,8 @@ export default function App() {
               setTwoFactorInput={setPassword}
               direction={direction}
               slideVariants={slideVariants}
-              handleSaveApiCredentials={handleUpdateSettings}
+              handleSaveApiCredentials={handleSaveApiCredentials}
+              currentProfileId={currentProfileId}
             />
           )}
 

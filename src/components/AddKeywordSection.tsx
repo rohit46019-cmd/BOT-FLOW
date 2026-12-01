@@ -84,6 +84,8 @@ const AddKeywordSection: React.FC<AddKeywordSectionProps> = ({
   const [newBlockedUsers, setNewBlockedUsers] = useState<string[]>([]);
   const [newBlockedUserKeywords, setNewBlockedUserKeywords] = useState<string[]>([]);
   const [blockedUserInput, setBlockedUserInput] = useState("");
+  const [newNegativeKeywords, setNewNegativeKeywords] = useState<string[]>([]);
+  const [negativeKeywordInput, setNegativeKeywordInput] = useState("");
   const [customGroupInput, setCustomGroupInput] = useState("");
   const [availableGroups, setAvailableGroups] = useState<{ id: string; title: string }[]>([]);
   const [showGroupDropdown, setShowGroupDropdown] = useState(false);
@@ -161,6 +163,8 @@ const AddKeywordSection: React.FC<AddKeywordSectionProps> = ({
       setNewBlockedUsers(Array.isArray(editingKeyword.blocked_users) ? editingKeyword.blocked_users : []);
       setNewBlockedUserKeywords(Array.isArray(editingKeyword.blocked_user_keywords) ? editingKeyword.blocked_user_keywords : []);
       setBlockedUserInput("");
+      setNewNegativeKeywords(Array.isArray(editingKeyword.negative_keywords) ? editingKeyword.negative_keywords : []);
+      setNegativeKeywordInput("");
     } else {
       setNewKeywords([""]);
       setNewReply("");
@@ -175,6 +179,8 @@ const AddKeywordSection: React.FC<AddKeywordSectionProps> = ({
       setNewBlockedUsers([]);
       setNewBlockedUserKeywords([]);
       setBlockedUserInput("");
+      setNewNegativeKeywords([]);
+      setNegativeKeywordInput("");
     }
   }, [editingKeyword]);
 
@@ -260,12 +266,28 @@ const AddKeywordSection: React.FC<AddKeywordSectionProps> = ({
     );
   };
 
+  const addNegativeKeyword = (rawVal: string) => {
+    const entries = rawVal.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+    if (entries.length === 0) return;
+    setNewNegativeKeywords(prev => Array.from(new Set([...prev, ...entries])));
+    setNegativeKeywordInput("");
+  };
+
+  const removeNegativeKeyword = (wordEntry: string) => {
+    setNewNegativeKeywords(prev => prev.filter(w => w !== wordEntry));
+  };
+
   const handleSave = () => {
     const pendingEntries = blockedUserInput
       .split(/[\n,]+/)
       .map(s => s.trim())
       .filter(Boolean);
     const finalBlockedUsers = Array.from(new Set([...newBlockedUsers, ...pendingEntries]));
+    const pendingNegEntries = negativeKeywordInput
+      .split(/[\n,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const finalNegativeKeywords = Array.from(new Set([...newNegativeKeywords, ...pendingNegEntries]));
     const activeWordsSet = new Set(newKeywords.map(k => k.trim().toLowerCase()).filter(Boolean));
     const finalBlockedUserKeywords = newBlockedUserKeywords
       .map(w => w.trim())
@@ -282,7 +304,8 @@ const AddKeywordSection: React.FC<AddKeywordSectionProps> = ({
       notify_on_hit: newNotifyOnHit,
       target_groups: newTargetGroups,
       blocked_users: finalBlockedUsers,
-      blocked_user_keywords: finalBlockedUserKeywords
+      blocked_user_keywords: finalBlockedUserKeywords,
+      negative_keywords: finalNegativeKeywords
     });
   };
 
@@ -719,6 +742,71 @@ const AddKeywordSection: React.FC<AddKeywordSectionProps> = ({
                   )}
                   <p className={`text-[8.5px] leading-tight ${darkMode ? 'text-slate-500' : 'text-slate-400'}`}>
                     Sirf is specific keyword/word ke liye block karein — jab ye user/bot message bhejega toh auto-reply ruk kar approval mangega (baaki keywords normal chalenge).
+                  </p>
+                </div>
+
+                {/* Negative Keywords / Exclusion Words */}
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between">
+                    <label className={`flex items-center gap-1 text-[10px] font-black uppercase tracking-wider ${darkMode ? 'text-amber-300' : 'text-amber-700'}`}>
+                      <ShieldCheck size={11} className="text-amber-500" />
+                      <span>Negative Keywords (Ignore If Present)</span>
+                    </label>
+                    <span className={`text-[9px] font-mono font-bold ${newNegativeKeywords.length > 0 ? 'text-amber-500' : 'text-slate-400'}`}>
+                      {newNegativeKeywords.length === 0 ? "None" : `${newNegativeKeywords.length} Excluded`}
+                    </span>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <div className="relative flex-1">
+                      <Hash size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-amber-400 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={negativeKeywordInput}
+                        onChange={(e) => setNegativeKeywordInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addNegativeKeyword(negativeKeywordInput);
+                          }
+                        }}
+                        placeholder="e.g. done, cancel, paid (comma separated)"
+                        className={`w-full pl-7 pr-2.5 py-1.5 border rounded-lg focus:ring-1 focus:ring-amber-500 outline-none text-xs font-mono transition ${
+                          darkMode ? 'bg-white/5 border-white/10 text-white placeholder-white/20' : 'bg-white border-slate-200 text-slate-900 placeholder-slate-400'
+                        }`}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => addNegativeKeyword(negativeKeywordInput)}
+                      className="px-2.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold text-[10px] rounded-lg transition flex items-center gap-1 flex-shrink-0"
+                    >
+                      <Plus size={11} /> Exclude
+                    </button>
+                  </div>
+                  {newNegativeKeywords.length > 0 && (
+                    <div className="flex flex-wrap gap-1 p-1.5 rounded-lg border bg-amber-500/5 border-amber-500/20">
+                      {newNegativeKeywords.map((neg, idx) => (
+                        <span
+                          key={`${neg}-${idx}`}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold ${
+                            darkMode ? 'bg-amber-500/20 text-amber-200 border border-amber-500/30' : 'bg-amber-100 text-amber-900 border border-amber-300'
+                          }`}
+                        >
+                          <span>🚫 {neg}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeNegativeKeyword(neg)}
+                            className="hover:text-amber-400 transition ml-0.5"
+                            title="Remove excluded word"
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <p className={`text-[8.5px] leading-tight ${darkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                    Agar message mein inme se koi bhi word hoga (jaise "done" ya "cancel"), toh ye rule reply nahi bhejega.
                   </p>
                 </div>
 
